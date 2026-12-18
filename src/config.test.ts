@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { loadConfig } from "./config.js";
 
 const validEnv = {
+  WP_AUTH_METHOD: "app-password",
   WP_SITE_URL: "https://example.com",
   WP_USERNAME: "svc",
   WP_APP_PASSWORD: "app-pass",
@@ -29,7 +30,7 @@ describe("loadConfig - required keys", () => {
   it("throws when all required keys are missing, naming each key", () => {
     let message = "";
     try {
-      loadConfig({});
+      loadConfig({ WP_AUTH_METHOD: "app-password" });
     } catch (e) {
       message = (e as Error).message;
     }
@@ -40,7 +41,7 @@ describe("loadConfig - required keys", () => {
 
   it("throws when only WP_APP_PASSWORD is missing", () => {
     expect(() =>
-      loadConfig({ WP_SITE_URL: "https://example.com", WP_USERNAME: "svc" })
+      loadConfig({ WP_AUTH_METHOD: "app-password", WP_SITE_URL: "https://example.com", WP_USERNAME: "svc" })
     ).toThrow(/WP_APP_PASSWORD/);
   });
 
@@ -52,7 +53,7 @@ describe("loadConfig - required keys", () => {
     let message = "";
     try {
       // missing site url, but password present – ensure the secret is not echoed
-      loadConfig({ WP_USERNAME: "svc", WP_APP_PASSWORD: "super-secret-value" });
+      loadConfig({ WP_AUTH_METHOD: "app-password", WP_USERNAME: "svc", WP_APP_PASSWORD: "super-secret-value" });
     } catch (e) {
       message = (e as Error).message;
     }
@@ -132,5 +133,51 @@ describe("loadConfig - WP_MCP_CONFIG file override", () => {
     expect(() =>
       loadConfig({ ...validEnv, WP_MCP_CONFIG: "/nonexistent/path/to/config.json" })
     ).toThrow(/not found/);
+  });
+});
+
+describe("loadConfig - OAuth", () => {
+  const oauthEnv = { WP_SITE_URL: "https://example.com/", WP_OAUTH_CLIENT_ID: "client-abc" };
+  it("defaults to oauth with endpoint defaults and port", () => {
+    const cfg = loadConfig(oauthEnv);
+    expect(cfg.authMethod).toBe("oauth");
+    expect(cfg.oauthClientId).toBe("client-abc");
+    expect(cfg.oauthAuthorizeUrl).toBe("https://example.com/oauth/authorize/");
+    expect(cfg.oauthTokenUrl).toBe("https://example.com/oauth/token/");
+    expect(cfg.oauthRedirectPort).toBe(53682);
+    expect(cfg.username).toBeUndefined();
+  });
+  it("requires WP_OAUTH_CLIENT_ID", () => {
+    expect(() => loadConfig({ WP_SITE_URL: "https://example.com" })).toThrow(/WP_OAUTH_CLIENT_ID/);
+  });
+  it("rejects an unknown WP_AUTH_METHOD", () => {
+    expect(() => loadConfig({ ...oauthEnv, WP_AUTH_METHOD: "basic" })).toThrow(/WP_AUTH_METHOD/);
+  });
+  it("accepts overrides and rejects cross-origin endpoints", () => {
+    const cfg = loadConfig({ ...oauthEnv, WP_OAUTH_TOKEN_URL: "https://example.com/custom/token", WP_OAUTH_REDIRECT_PORT: "60000" });
+    expect(cfg.oauthTokenUrl).toBe("https://example.com/custom/token");
+    expect(cfg.oauthRedirectPort).toBe(60000);
+    expect(() => loadConfig({ ...oauthEnv, WP_OAUTH_TOKEN_URL: "https://evil.example.net/token" })).toThrow(/WP_OAUTH_TOKEN_URL/);
+    expect(() => loadConfig({ ...oauthEnv, WP_OAUTH_AUTHORIZE_URL: "https://evil.example.net/a" })).toThrow(/WP_OAUTH_AUTHORIZE_URL/);
+  });
+  it("rejects bad ports", () => {
+    for (const port of ["80", "70000", "abc", "1.5"]) {
+      expect(() => loadConfig({ ...oauthEnv, WP_OAUTH_REDIRECT_PORT: port })).toThrow(/WP_OAUTH_REDIRECT_PORT/);
+    }
+  });
+  it("reads oauth keys from the config file", () => {
+    const file = writeTempJson({ oauthClientId: "from-file", oauthRedirectPort: 60001 });
+    const cfg = loadConfig({ WP_SITE_URL: "https://example.com", WP_MCP_CONFIG: file });
+    expect(cfg.oauthClientId).toBe("from-file");
+    expect(cfg.oauthRedirectPort).toBe(60001);
+  });
+  it("does not echo a secret value in errors", () => {
+    let message = "";
+    try {
+      loadConfig({ WP_APP_PASSWORD: "super-secret-value", WP_OAUTH_CLIENT_ID: "c" });
+    } catch (e) {
+      message = (e as Error).message;
+    }
+    expect(message).not.toMatch(/super-secret-value/);
   });
 });
