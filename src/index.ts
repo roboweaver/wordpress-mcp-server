@@ -6,6 +6,7 @@ import { loadConfig, type WPConfig } from "./config.js";
 import { createWPRequester } from "./wp-client.js";
 import { AppPasswordProvider, OAuthProvider, type AuthProvider } from "./auth.js";
 import { KeychainTokenStore } from "./token-store.js";
+import { runLogin, systemOpenBrowser, ttyPromptSecret } from "./login.js";
 
 // ================ INTERFACES ================
 
@@ -1949,6 +1950,27 @@ async function main() {
     process.exit(1);
   }
 
+  if (process.argv[2] === "login") {
+    // Separate subcommand: stdout is the MCP channel, so all output goes to stderr and
+    // the MCP server is never started.
+    try {
+      await runLogin({
+        config,
+        store: new KeychainTokenStore(config.siteUrl),
+        deps: {
+          log: (line) => console.error(line),
+          openBrowser: systemOpenBrowser,
+          promptSecret: ttyPromptSecret,
+          env: process.env,
+          noBrowser: process.argv.includes("--no-browser"),
+        },
+      });
+      process.exit(0);
+    } catch (error) {
+      console.error(error instanceof Error ? error.message : "Login failed.");
+      process.exit(1);
+    }
+  }
   const auth: AuthProvider =
     config.authMethod === "app-password"
       ? new AppPasswordProvider(config)

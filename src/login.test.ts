@@ -1,0 +1,95 @@
+import { describe, it, expect, afterEach } from "vitest";
+import http from "node:http";
+import net from "node:net";
+import type { AddressInfo } from "node:net";
+import type { WPConfig } from "./config.js";
+import { runLogin, type LoginDeps } from "./login.js";
+import { MemoryTokenStore } from "./token-store.js";
+
+const SECRET = "client-secret-ABC";
+const servers: http.Server[] = [];
+afterEach(() => { for (const s of servers.splice(0)) s.close(); });
+
+async function freePort(): Promise<number> {
+  return new Promise((resolve) => {
+    const s = net.createServer().listen(0, "127.0.0.1", () => { const p = (s.address() as AddressInfo).port; s.close(() => resolve(p)); });
+  });
+}
+
+async function setup(tokenStatus = 200) {
+  const server = http.createServer((req, res) => {
+    req.resume();
+    req.on("end", () => {
+      res.writeHead(tokenStatus, { "Content-Type": "application/json" });
+      res.end(JSON.stringify(tokenStatus === 200 ? { access_token: "AT-1", token_type: "Bearer", expires_in: 3600 } : { error: "invalid_grant" }));
+    });
+  });
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+  servers.push(server);
+  const origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  const port = await freePort();
+  const config = {
+    siteUrl: origin, authMethod: "oauth", oauthClientId: "cid", oauthAuthorizeUrl: `${origin}/oauth/authorize/`,
+    oauthTokenUrl: `${origin}/oauth/token/`, oauthRedirectPort: port, allowInsecureHttp: true, allowPrivateHosts: true, allowDestructive: false,
+  } as WPConfig;
+  const out: string[] = [];
+  let opened = 0;
+  const deps: LoginDeps = {
+    log: (l) => out.push(l),
+    // Simulates the browser finishing the WordPress login: follow state back to the loopback.
+    openBrowser: async (url) => {
+      opened++;
+      const state = new URL(url).searchParams.get("state");
+      await fetch(`http://127.0.0.1:${port}/callback?code=thecode&state=${state}`);
+    },
+    promptSecret: async () => { throw new Error("should not prompt"); },
+    env: { WP_OAUTH_CLIENT_SECRET: SECRET },
+    noBrowser: false,
+  };
+  return { config, deps, out, opened: () => opened, port };
+}
+
+describe("runLogin", () => {
+  it("stores tokens and the secret, and prints no secret", async () => {
+    const s = await setup();
+    const store = new MemoryTokenStore();
+    await runLogin({ config: s.config, store, deps: s.deps });
+    expect(store.tokens?.accessToken).toBe("AT-1");
+    expect(store.clientSecret).toBe(SECRET);
+    const text = s.out.join("\n");
+    expect(text).not.toContain(SECRET);
+    expect(text).not.toContain("AT-1");
+    expect(text).toContain("Logged in to");
+  });
+
+  it("does not open a browser with --no-browser", async () => {
+    const s = await setup();
+    s.deps.noBrowser = true;
+    const store = new MemoryTokenStore();
+    const p = runLogin({ config: s.config, store, deps: s.deps });
+    // Drive the callback ourselves from the printed URL.
+    await new Promise((r) => setTimeout(r, 100));
+    const url = s.out.find((l) => l.startsWith("http"))!;
+    await fetch(`http://127.0.0.1:${s.port}/callback?code=c&state=${new URL(url).searchParams.get("state")}`);
+    await p;
+    expect(s.opened()).toBe(0);
+    expect(store.tokens).not.toBeNull();
+  });
+
+  it("fails clearly when the port is busy", async () => {
+    const s = await setup();
+    const blocker = net.createServer().listen(s.port, "127.0.0.1");
+    await new Promise((r) => blocker.once("listening", r));
+    try {
+      await expect(runLogin({ config: s.config, store: new MemoryTokenStore(), deps: s.deps })).rejects.toThrow(/busy/);
+    } finally { blocker.close(); }
+  });
+
+  it("stores nothing when the exchange fails", async () => {
+    const s = await setup(400);
+    const store = new MemoryTokenStore();
+    await expect(runLogin({ config: s.config, store, deps: s.deps })).rejects.toThrow(/Token request failed \(status 400, invalid_grant\)/);
+    expect(store.tokens).toBeNull();
+    expect(store.clientSecret).toBeNull();
+  });
+});
