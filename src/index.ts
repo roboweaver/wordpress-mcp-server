@@ -2,9 +2,10 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
-import axios from "axios";
 import { loadConfig, type WPConfig } from "./config.js";
-import { validateTarget } from "./security.js";
+import { createWPRequester } from "./wp-client.js";
+import { AppPasswordProvider, OAuthProvider, type AuthProvider } from "./auth.js";
+import { KeychainTokenStore } from "./token-store.js";
 
 // ================ INTERFACES ================
 
@@ -162,88 +163,19 @@ const server = new McpServer({
 // model-visible tool parameters.
 let config: WPConfig;
 
-// Dedicated axios instance for WordPress REST calls. maxRedirects: 0 prevents the
-// client from silently following cross-host redirects that could leak the
-// Authorization header to an unintended host. Basic auth is attached per request
-// (below), NOT as a global default, so credentials are only sent to validated targets.
-const wpClient = axios.create({ maxRedirects: 0 });
+// Requester built in main() from the loaded config and the selected AuthProvider.
+// Credentials are attached per request inside the requester, never as a default header.
+let wpRequester: ReturnType<typeof createWPRequester>;
 
-// Helper function for making WordPress API requests.
-// Reads siteUrl and credentials from the loaded config; validates the target URL
-// against the SSRF/HTTPS policy before issuing the request.
-async function makeWPRequest<T>({
-  endpoint,
-  method = 'GET',
-  data = null,
-  params = null
-}: {
+// Thin delegate so the tool handlers below stay unchanged.
+async function makeWPRequest<T>(opts: {
   endpoint: string;
   method?: 'GET' | 'POST' | 'PUT' | 'DELETE';
   data?: any;
   params?: any;
 }): Promise<T> {
-  const fullUrl = `${config.siteUrl}/wp-json/wp/v2/${endpoint}`;
-
-  // Enforce HTTPS + SSRF/allowlist policy before any network activity.
-  await validateTarget(fullUrl, config);
-
-  const authString = Buffer.from(`${config.username}:${config.password}`).toString('base64');
-
-  try {
-    const response = await wpClient({
-      method,
-      url: fullUrl,
-      headers: {
-        'Authorization': `Basic ${authString}`,
-        'Content-Type': 'application/json',
-      },
-      data: data,
-      params: params
-    });
-    
-    return response.data as T;
-  } catch (error) {
-    // Sanitized error reporting (Req 7.1, 7.2): surface a useful summary
-    // (HTTP status + a short upstream message) without ever leaking the
-    // request URL with its query params, request headers, the Basic auth
-    // string, or the full axios error object (which serializes all of those).
-    const MAX_UPSTREAM_MESSAGE_LENGTH = 200;
-
-    if (axios.isAxiosError(error)) {
-      const status = error.response?.status;
-
-      // Use ONLY the WordPress upstream `message` field. Never fall back to
-      // error.message, which for a failed request can embed the full URL.
-      const rawMessage = error.response?.data?.message;
-      const upstreamMessage =
-        typeof rawMessage === 'string' && rawMessage.trim().length > 0
-          ? rawMessage.trim().slice(0, MAX_UPSTREAM_MESSAGE_LENGTH)
-          : undefined;
-
-      if (status !== undefined) {
-        throw new Error(
-          upstreamMessage
-            ? `WordPress API error (status ${status}): ${upstreamMessage}`
-            : `WordPress API error (status ${status})`
-        );
-      }
-
-      // No response received: a network/transport-level failure. Report a
-      // generic message and deliberately omit error.message, error.config.url,
-      // and any request details that could expose the target URL or params.
-      throw new Error('WordPress API request failed: no response received from the WordPress site.');
-    }
-
-    // Non-axios errors are unexpected here (target validation runs before the
-    // request, outside this try). Re-throw with just the message, truncated, so
-    // no large or structured payload is propagated.
-    if (error instanceof Error) {
-      throw new Error(error.message.slice(0, MAX_UPSTREAM_MESSAGE_LENGTH));
-    }
-    throw new Error('WordPress API request failed.');
-  }
+  return wpRequester<T>(opts);
 }
-
 // ================ USER TOOLS ================
 
 // Get Users with advanced filtering
@@ -2017,6 +1949,11 @@ async function main() {
     process.exit(1);
   }
 
+  const auth: AuthProvider =
+    config.authMethod === "app-password"
+      ? new AppPasswordProvider(config)
+      : new OAuthProvider({ config, store: new KeychainTokenStore(config.siteUrl) });
+  wpRequester = createWPRequester({ config, auth });
   const transport = new StdioServerTransport();
   await server.connect(transport);
   console.error("WordPress MCP Server running on stdio");
