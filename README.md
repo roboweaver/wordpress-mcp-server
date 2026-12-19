@@ -4,7 +4,7 @@
 
 A Model Context Protocol (MCP) server that lets AI assistants interact with a WordPress site through the WordPress REST API. It provides tools for managing users, posts, comments, and categories, plus a set of Jetpack/WP.com site-stats tools.
 
-> **Breaking change:** Tools no longer accept `siteUrl`, `username`, or `password` parameters. Credentials and the site URL are now supplied to the server via environment variables (see [Server configuration](#server-configuration-environment-variables)). Update your MCP client configuration accordingly.
+> **Breaking change:** Tools no longer accept `siteUrl`, `username`, or `password` parameters. The site URL is supplied via environment variables (see [Server configuration](#server-configuration-environment-variables)), and WordPress now owns the login: the default is OAuth with a browser login (see [Logging in](#logging-in)). Application passwords are a legacy opt-in (`WP_AUTH_METHOD=app-password`). Update your MCP client configuration accordingly.
 
 <a href="https://glama.ai/mcp/servers/@prathammanocha/wordpress-mcp-server">
   <img width="380" height="200" src="https://glama.ai/mcp/servers/@prathammanocha/wordpress-mcp-server/badge" alt="WordPress Server MCP server" />
@@ -12,20 +12,24 @@ A Model Context Protocol (MCP) server that lets AI assistants interact with a Wo
 
 ## Security model
 
-Credentials and the target site URL are **not** part of the tool surface. They are supplied to the server out-of-band via environment variables (or a JSON config file) and are never passed as per-call tool parameters, so they never flow through the model context. In addition, the server:
+Credentials and the target site URL are **not** part of the tool surface. The site URL comes from environment variables (or a JSON config file). Credentials are an OAuth bearer token that WordPress issues after you log in on a WordPress page. The token lives in the macOS Keychain and is never passed as a tool parameter, so it never flows through the model context. In addition, the server:
 
 - Enforces `https:` for all requests (plain `http:` is allowed only to loopback addresses, and only when explicitly enabled for local development).
 - Blocks requests to private, loopback, link-local, and unique-local IP ranges (SSRF protection), unless explicitly enabled.
 - Supports an optional host allowlist.
 - Gates destructive operations (deleting users, force-deleting posts, deleting categories) behind an explicit opt-in.
-- Does not follow redirects (`maxRedirects: 0`) so the `Authorization` header cannot leak to another host.
+- Does not follow redirects (`maxRedirects: 0`) so the `Authorization` header cannot leak to another host. The `Authorization` header is attached per request, never as a client default.
+- Sends the OAuth token request only to endpoints with the same origin as `WP_SITE_URL`, validated by the same HTTPS/SSRF policy as every other call.
+- Uses PKCE (S256) and a random `state` on every login, and a one-shot listener bound to `127.0.0.1` only.
+- Makes no network call at startup and never retries in a loop: at most one retry after a 401, then a "login required" error.
 - Returns sanitized errors (HTTP status + a short upstream message only), never URLs with query params, headers, or credentials.
 
 ## Prerequisites
 
 - Node.js v20 or higher (the build runs on v18+, but the test toolchain requires v20+)
 - A WordPress site with the REST API enabled (default in WordPress 4.7+)
-- A WordPress **Application Password** for a dedicated, least-privilege service user
+- macOS (the token store is the Keychain, via `/usr/bin/security`)
+- The **WP OAuth Server** plugin (`oauth2-provider`, free tier) on the WordPress site
 
 ## Installation
 
@@ -45,39 +49,74 @@ Credentials and the target site URL are **not** part of the tool surface. They a
    ```
 
 ## WordPress configuration
+1. Install and activate **WP OAuth Server** (plugin slug `oauth2-provider`, free tier tested at 4.5.3). No licence is needed.
+2. In **OAuth Server → Settings**, enable the server and the **Authorization Code** grant. Save, then save **Settings → Permalinks** once so `/oauth/*` routes work.
+3. In **OAuth Server → Clients**, add one client:
+   - Grant type: Authorization Code.
+   - Redirect URI: `http://127.0.0.1:53682/callback` (the port is fixed; the plugin rejects any other redirect URI). Use your own port if 53682 is taken, and set `WP_OAUTH_REDIRECT_PORT` to match.
+   - Scope: leave empty (the free tier has only `basic`).
+4. Note the client ID and client secret. The free tier has no public clients, so the token request needs the secret.
 
-1. Ensure the WordPress REST API is enabled (default in WordPress 4.7+).
-2. Create an Application Password (WordPress 5.6+):
-   - Log in to the WordPress admin panel.
-   - Go to **Users → Profile** (or **Users → All Users → Edit** for the service user).
-   - Scroll to **Application Passwords**.
-   - Enter a name (e.g. "MCP Server") and click **Add New Application Password**.
-   - Copy the generated password — it is shown only once.
+Authorization is the WordPress user's own: the logged-in user's role limits what the token can do. Log in as a user with the lowest role that covers the tools you use. Content-only workflows work at the **Editor** level; the `create-user` / `update-user` / `delete-user` tools and the stats tools need admin-level capabilities. WordPress enforces these limits server-side.
 
-For least privilege, provision a dedicated service user with the lowest role that covers the tools you actually use. Content-only workflows work at the **Editor** level; the `create-user` / `update-user` / `delete-user` tools and the stats tools require admin-level capabilities. WordPress enforces these capability limits server-side regardless of what the model is prompted to do.
+The `miniOrange` OAuth server plugin was evaluated and does not work for this flow.
 
 ## Server configuration (environment variables)
-
 Configuration is read from environment variables. A JSON file referenced by `WP_MCP_CONFIG` may override individual values.
 
 | Variable                 | Required | Default | Description                                                                                 |
 | ------------------------ | -------- | ------- | ------------------------------------------------------------------------------------------- |
 | `WP_SITE_URL`            | yes      | —       | Base URL of the WordPress site. Must be `https:` unless an insecure-http override is set.    |
-| `WP_USERNAME`            | yes      | —       | Service-user login.                                                                          |
-| `WP_APP_PASSWORD`        | yes      | —       | Application Password for the service user.                                                   |
+| `WP_AUTH_METHOD`         | no       | `oauth` | `oauth` or `app-password` (legacy, explicit opt-in; never auto-detected).                    |
+| `WP_OAUTH_CLIENT_ID`     | yes (oauth) | —    | OAuth client ID (not secret).                                                                |
+| `WP_OAUTH_REDIRECT_PORT` | no       | `53682` | Fixed loopback port; must match the registered redirect URI. Integer 1024-65535.             |
+| `WP_OAUTH_AUTHORIZE_URL` | no       | `<site>/oauth/authorize/` | Authorize endpoint. Must have the same origin as `WP_SITE_URL`.            |
+| `WP_OAUTH_TOKEN_URL`     | no       | `<site>/oauth/token/` | Token endpoint. Must have the same origin as `WP_SITE_URL`.                    |
+| `WP_OAUTH_CLIENT_SECRET` | login only | —     | Read only by `login`, for the first login. It is then stored in the Keychain; the server never reads it from the environment. |
+| `WP_USERNAME`            | legacy only | —    | Required only with `WP_AUTH_METHOD=app-password`.                                            |
+| `WP_APP_PASSWORD`        | legacy only | —    | Required only with `WP_AUTH_METHOD=app-password`. Ignored under `oauth`.                     |
 | `WP_ALLOW_INSECURE_HTTP` | no       | `false` | Allow `http:` to loopback hosts only (local development). Non-loopback `http:` is rejected.  |
 | `WP_ALLOW_PRIVATE_HOSTS` | no       | `false` | Allow private / loopback / link-local / unique-local IP targets (SSRF protection off).       |
-| `WP_ALLOW_DESTRUCTIVE`   | no       | `false` | Allow destructive tools: `delete-user`, `delete-post` (force), `delete-category`.            |
+| `WP_ALLOW_DESTRUCTIVE`   | no       | `false` | Allow destructive tools: `delete-user`, `delete-post` (force), `delete-category`. Independent of the auth method. |
 | `WP_ALLOWED_HOSTS`       | no       | —       | Comma-separated host allowlist. When set, only these hosts may be targeted.                  |
-| `WP_MCP_CONFIG`          | no       | —       | Path to a JSON config file whose values override the environment.                            |
+| `WP_MCP_CONFIG`          | no       | —       | Path to a JSON config file whose values override the environment (`authMethod`, `oauthClientId`, `oauthAuthorizeUrl`, `oauthTokenUrl`, `oauthRedirectPort` also work there). |
 
 Boolean toggles are truthy only for the string `true` (case-insensitive); any other value is treated as `false`. The server fails fast on startup (exit 1) if a required variable is missing or invalid; error messages name the missing keys but never their values.
 
 > **Note:** Connecting to a loopback `http:` WordPress instance for local development requires **both** `WP_ALLOW_INSECURE_HTTP=true` and `WP_ALLOW_PRIVATE_HOSTS=true`, since a loopback address is also a private range.
 
-## MCP configuration
+## Logging in
+The MCP server never opens a browser. Stdout is the MCP channel, and the MCP host starts several server processes at once, so login is a separate command you run in a terminal:
 
-Add the server to your MCP settings, supplying credentials via `env`:
+```bash
+WP_SITE_URL=https://example.com WP_OAUTH_CLIENT_ID=<client id> \
+  node path/to/wordpress-mcp-server/build/index.js login
+```
+
+The command prompts for the client secret (hidden) on the first run, or reads `WP_OAUTH_CLIENT_SECRET`. It prints the WordPress authorize URL to stderr and opens it in your browser (use `--no-browser` to skip opening). You log in on the WordPress page, and WordPress redirects to `http://127.0.0.1:<port>/callback`, which the command listens on once. The command then exchanges the code (PKCE S256), stores the tokens in the Keychain, and exits 0.
+
+If the port is busy the command exits with "another login may be in progress or the port is in use". There is no random-port fallback, because the plugin accepts only the registered redirect URI.
+
+When a tool call finds no usable token it returns "Not logged in to WordPress, or the login expired. Run: node ... login". Nothing else happens: no browser, no retry loop, no startup probe. After you log in again, tool calls work without restarting the server. A 401 from WordPress triggers at most one retry (only if a refresh token exists); otherwise the same "login required" message appears, and later calls make no network request until a new token is stored.
+
+### Token storage
+Tokens are stored in the macOS Keychain under service `wordpress-mcp-oauth`, account = the site origin (`https://example.com`). The client secret uses the account `https://example.com#client-secret`. Writes go through `security -i` on stdin, so secrets never appear in process arguments. To log out:
+
+```bash
+security delete-generic-password -s wordpress-mcp-oauth -a "https://example.com"
+security delete-generic-password -s wordpress-mcp-oauth -a "https://example.com#client-secret"
+```
+
+Logging in again overwrites the stored token. It does not revoke the earlier one.
+
+### Open points (your decision)
+- **Token lifetime and no refresh.** On the free tier the access token lasts 3600 seconds (observed locally: `expires_in` 3600). The plugin issues a refresh token but refuses the refresh grant (HTTP 400), so you must run `login` again about every hour. The server tries one refresh when a stored refresh token exists, treats a refusal as "login required", and does not retry it. Pro is said to add working refresh, public clients, and longer lifetimes; that is a purchase decision and nothing here buys or enters a licence.
+- **Legacy app-password provider.** It is kept as an explicit opt-in (`WP_AUTH_METHOD=app-password`). Remove it if you never want it; the OAuth path does not depend on it.
+- **Login inside a tool call.** Not done. A tool call returns "login required" instead of opening a browser.
+- **Not tested:** HTTPS sites, Wordfence, and `Authorization` header pass-through on accuweaver.com / dev.accuweaver.com. The plugin is not installed there, and the end-to-end test ran only against a local WordPress at `http://localhost:8089`. Refresh was covered by unit tests with a fake token server only.
+
+## MCP configuration
+Add the server to your MCP settings. No credential goes in `env`; log in once with the `login` command above:
 
 ```json
 {
@@ -87,8 +126,7 @@ Add the server to your MCP settings, supplying credentials via `env`:
       "args": ["path/to/wordpress-mcp-server/build/index.js"],
       "env": {
         "WP_SITE_URL": "https://example.com",
-        "WP_USERNAME": "your-service-user",
-        "WP_APP_PASSWORD": "xxxx xxxx xxxx xxxx xxxx xxxx"
+        "WP_OAUTH_CLIENT_ID": "your-oauth-client-id"
       }
     }
   }
@@ -153,10 +191,10 @@ These tools require a Jetpack-connected site and elevated privileges.
 ## Security considerations
 
 - Use HTTPS for your WordPress site (enforced by default).
-- Use an Application Password for a dedicated, least-privilege service user — never your main WordPress password.
+- Log in as a dedicated, least-privilege WordPress user. Never put a password, token, or client secret in the MCP configuration.
 - Keep `WP_ALLOW_DESTRUCTIVE`, `WP_ALLOW_INSECURE_HTTP`, and `WP_ALLOW_PRIVATE_HOSTS` off unless you specifically need them.
 - Use `WP_ALLOWED_HOSTS` to pin the server to known hosts.
-- Rotate Application Passwords periodically and revoke unused ones.
+- Revoke unused OAuth clients and tokens in WordPress. If you use the legacy app-password method, rotate Application Passwords periodically.
 
 ## Development
 
@@ -166,7 +204,7 @@ npm test        # run the vitest unit tests
 npm run dev     # watch mode (recompile on change)
 ```
 
-Unit tests cover the security-critical units: target validation / SSRF guard (`validateTarget`) and configuration loading (`loadConfig`).
+Unit tests cover target validation / SSRF guard (`validateTarget`), configuration loading (`loadConfig`), the Keychain store, the OAuth helpers (PKCE, token requests, loopback listener), the auth providers, the request client, and the `login` command.
 
 ## License
 
