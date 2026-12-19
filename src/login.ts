@@ -2,20 +2,21 @@ import { execFile } from "node:child_process";
 import type { WPConfig } from "./config.js";
 import type { TokenStore } from "./token-store.js";
 import {
-  buildAuthorizeUrl, exchangeCode, generatePkce, generateState, runLoopbackLogin,
+  buildAuthorizeUrl, exchangeCode, generatePkce, generateState, revokeToken, runLoopbackLogin,
   type HttpPost,
 } from "./oauth.js";
+import { discoverEndpoints, type Endpoints } from "./discovery.js";
 import { validateTarget } from "./security.js";
 
 export interface LoginDeps {
   /** Writes a line to stderr (stdout is the MCP channel). */
   log: (line: string) => void;
   openBrowser: (url: string) => Promise<void>;
-  /** Returns the client secret typed by the user, with echo off. */
-  promptSecret: (question: string) => Promise<string>;
   env: Record<string, string | undefined>;
   noBrowser: boolean;
   http?: HttpPost;
+  /** Endpoint resolution; defaults to overrides then discovery. */
+  discover?: (config: WPConfig) => Promise<Endpoints>;
   timeoutMs?: number;
 }
 
@@ -23,20 +24,18 @@ export async function runLogin({ config, store, deps }: { config: WPConfig; stor
   if (config.authMethod !== "oauth") {
     throw new Error("Login applies to WP_AUTH_METHOD=oauth only.");
   }
-  await validateTarget(config.oauthAuthorizeUrl, config);
-  await validateTarget(config.oauthTokenUrl, config);
-
-  let clientSecret = await store.loadClientSecret();
-  let secretIsNew = false;
-  if (!clientSecret) {
-    clientSecret = deps.env.WP_OAUTH_CLIENT_SECRET || (await deps.promptSecret("WordPress OAuth client secret (input hidden): "));
-    if (!clientSecret) throw new Error("A client secret is required for the first login.");
-    secretIsNew = true;
-  }
+  const endpoints = await (deps.discover ?? ((c) => discoverEndpoints(c)))(config);
+  await validateTarget(endpoints.authorize, config);
+  await validateTarget(endpoints.token, config);
+  // The client secret is optional (IndieAuth is a public client); use one only if stored or in the env.
+  const storedSecret = await store.loadClientSecret();
+  const envSecret = deps.env.WP_OAUTH_CLIENT_SECRET || undefined;
+  const clientSecret = storedSecret ?? envSecret ?? null;
+  const secretIsNew = !storedSecret && !!envSecret;
 
   const { verifier, challenge } = generatePkce();
   const state = generateState();
-  const authorizeUrl = buildAuthorizeUrl(config, state, challenge);
+  const authorizeUrl = buildAuthorizeUrl(config, endpoints.authorize, state, challenge);
 
   const code = await runLoopbackLogin({
     port: config.oauthRedirectPort,
@@ -55,9 +54,9 @@ export async function runLogin({ config, store, deps }: { config: WPConfig; stor
     },
   });
 
-  const tokens = await exchangeCode({ config, clientSecret, http: deps.http }, code, verifier);
+  const tokens = await exchangeCode({ config, tokenUrl: endpoints.token, clientSecret, http: deps.http }, code, verifier);
   // Save only after a successful exchange; a failed login stores nothing.
-  if (secretIsNew) await store.saveClientSecret(clientSecret);
+  if (secretIsNew && clientSecret) await store.saveClientSecret(clientSecret);
   await store.save(tokens);
   deps.log(`Logged in to ${config.siteUrl}`);
 }
@@ -67,38 +66,53 @@ export const systemOpenBrowser = (url: string): Promise<void> =>
     execFile("open", [url], (err) => (err ? reject(new Error("open failed")) : resolve()));
   });
 
-/** Reads a line from the TTY with echo disabled. */
-export function ttyPromptSecret(question: string): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const stdin = process.stdin;
-    if (!stdin.isTTY) {
-      reject(new Error("No TTY for the client secret prompt. Set WP_OAUTH_CLIENT_SECRET for the first login."));
-      return;
-    }
-    process.stderr.write(question);
-    let buf = "";
-    stdin.setRawMode(true);
-    stdin.resume();
-    stdin.setEncoding("utf8");
-    const onData = (chunk: string) => {
-      for (const ch of chunk) {
-        if (ch === "\r" || ch === "\n" || ch === "\u0004") {
-          stdin.setRawMode(false);
-          stdin.pause();
-          stdin.removeListener("data", onData);
-          process.stderr.write("\n");
-          resolve(buf);
-          return;
-        }
-        if (ch === "\u0003") {
-          stdin.setRawMode(false);
-          reject(new Error("Cancelled."));
-          return;
-        }
-        if (ch === "\u007f") buf = buf.slice(0, -1);
-        else buf += ch;
+export interface LogoutDeps {
+  log: (line: string) => void;
+  http?: HttpPost;
+  discover?: (config: WPConfig) => Promise<Endpoints>;
+}
+
+/**
+ * Revokes the stored refresh token then access token at the server, then always clears
+ * the local entry. Returns true only when the server revoked everything it was given.
+ * Never logs tokens.
+ */
+export async function runLogout({ config, store, deps }: { config: WPConfig; store: TokenStore; deps: LogoutDeps }): Promise<boolean> {
+  if (config.authMethod !== "oauth") {
+    throw new Error("Logout applies to WP_AUTH_METHOD=oauth only.");
+  }
+  const tokens = await store.load();
+  if (!tokens) {
+    deps.log(`No stored login for ${config.siteUrl}; nothing to revoke.`);
+    await store.clear();
+    return true;
+  }
+  let revoked = false;
+  let reason = "";
+  try {
+    const endpoints = await (deps.discover ?? ((c) => discoverEndpoints(c)))(config);
+    if (!endpoints.revocation) {
+      reason = "the server has no revocation endpoint";
+    } else {
+      const clientSecret = await store.loadClientSecret();
+      const rdeps = { config, revocationUrl: endpoints.revocation, clientSecret, http: deps.http };
+      let failed = false;
+      if (tokens.refreshToken) {
+        await revokeToken(rdeps, tokens.refreshToken, "refresh_token").catch(() => { failed = true; });
       }
-    };
-    stdin.on("data", onData);
-  });
+      await revokeToken(rdeps, tokens.accessToken, "access_token").catch(() => { failed = true; });
+      revoked = !failed;
+      if (failed) reason = "the server did not accept the revocation request";
+    }
+  } catch {
+    reason = "the revocation endpoint could not be reached";
+  } finally {
+    await store.clear();
+  }
+  deps.log(
+    revoked
+      ? `Logged out of ${config.siteUrl}: tokens revoked at the server and removed locally.`
+      : `Logged out of ${config.siteUrl}: tokens were removed locally only, because ${reason}.`
+  );
+  return revoked;
 }

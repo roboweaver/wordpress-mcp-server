@@ -3,7 +3,8 @@ import http from "node:http";
 import net from "node:net";
 import type { AddressInfo } from "node:net";
 import type { WPConfig } from "./config.js";
-import { runLogin, type LoginDeps } from "./login.js";
+import type { HttpPost } from "./oauth.js";
+import { runLogin, runLogout, type LoginDeps } from "./login.js";
 import { MemoryTokenStore } from "./token-store.js";
 
 const SECRET = "client-secret-ABC";
@@ -30,7 +31,7 @@ async function setup(tokenStatus = 200) {
   const port = await freePort();
   const config = {
     siteUrl: origin, authMethod: "oauth", oauthClientId: "cid", oauthAuthorizeUrl: `${origin}/oauth/authorize/`,
-    oauthTokenUrl: `${origin}/oauth/token/`, oauthRedirectPort: port, allowInsecureHttp: true, allowPrivateHosts: true, allowDestructive: false,
+    oauthTokenUrl: `${origin}/oauth/token/`, oauthRevocationUrl: `${origin}/oauth/revoke/`, oauthScope: "read create", oauthRedirectPort: port, allowInsecureHttp: true, allowPrivateHosts: true, allowDestructive: false,
   } as WPConfig;
   const out: string[] = [];
   let opened = 0;
@@ -42,19 +43,29 @@ async function setup(tokenStatus = 200) {
       const state = new URL(url).searchParams.get("state");
       await fetch(`http://127.0.0.1:${port}/callback?code=thecode&state=${state}`);
     },
-    promptSecret: async () => { throw new Error("should not prompt"); },
-    env: { WP_OAUTH_CLIENT_SECRET: SECRET },
+    env: {},
     noBrowser: false,
   };
   return { config, deps, out, opened: () => opened, port };
 }
 
 describe("runLogin", () => {
-  it("stores tokens and the secret, and prints no secret", async () => {
+  it("logs in with no secret, no prompt, and sends the scope", async () => {
     const s = await setup();
     const store = new MemoryTokenStore();
     await runLogin({ config: s.config, store, deps: s.deps });
     expect(store.tokens?.accessToken).toBe("AT-1");
+    expect(store.clientSecret).toBeNull();
+    const text = s.out.join("\n");
+    expect(new URL(s.out.find((l) => l.startsWith("http"))!).searchParams.get("scope")).toBe("read create");
+    expect(text).not.toContain("AT-1");
+    expect(text).toContain("Logged in to");
+  });
+  it("uses an env client secret if given, stores it, and prints no secret", async () => {
+    const s = await setup();
+    s.deps.env = { WP_OAUTH_CLIENT_SECRET: SECRET };
+    const store = new MemoryTokenStore();
+    await runLogin({ config: s.config, store, deps: s.deps });
     expect(store.clientSecret).toBe(SECRET);
     const text = s.out.join("\n");
     expect(text).not.toContain(SECRET);
@@ -91,5 +102,64 @@ describe("runLogin", () => {
     await expect(runLogin({ config: s.config, store, deps: s.deps })).rejects.toThrow(/Token request failed \(status 400, invalid_grant\)/);
     expect(store.tokens).toBeNull();
     expect(store.clientSecret).toBeNull();
+  });
+});
+
+describe("runLogout", () => {
+  function fakeHttp(status = 200) {
+    const calls: { url: string; body: URLSearchParams }[] = [];
+    const http: HttpPost = async (cfg) => {
+      calls.push({ url: cfg.url, body: new URLSearchParams(cfg.data) });
+      return { status, data: {} };
+    };
+    return { http, calls };
+  }
+  const cfg = {
+    siteUrl: "https://example.com", authMethod: "oauth", oauthClientId: "https://example.com/client",
+    oauthAuthorizeUrl: "https://example.com/a", oauthTokenUrl: "https://example.com/t", oauthRevocationUrl: "https://example.com/r",
+    oauthScope: "read", oauthRedirectPort: 53682, allowInsecureHttp: false, allowPrivateHosts: true, allowDestructive: false,
+  } as WPConfig;
+  it("revokes refresh then access token, then clears, printing no tokens", async () => {
+    const store = new MemoryTokenStore();
+    store.tokens = { accessToken: "AT-SECRET", refreshToken: "RT-SECRET" };
+    const f = fakeHttp();
+    const out: string[] = [];
+    const ok = await runLogout({ config: cfg, store, deps: { log: (l) => out.push(l), http: f.http } });
+    expect(ok).toBe(true);
+    expect(f.calls.map((c) => c.body.get("token_type_hint"))).toEqual(["refresh_token", "access_token"]);
+    expect(f.calls.map((c) => c.body.get("token"))).toEqual(["RT-SECRET", "AT-SECRET"]);
+    expect(f.calls[0].url).toBe("https://example.com/r");
+    expect(store.tokens).toBeNull();
+    const text = out.join("\n");
+    expect(text).not.toContain("AT-SECRET");
+    expect(text).not.toContain("RT-SECRET");
+    expect(text).toContain("revoked at the server");
+  });
+  it("clears local tokens even when revocation fails, and returns false", async () => {
+    const store = new MemoryTokenStore();
+    store.tokens = { accessToken: "AT-SECRET", refreshToken: "RT-SECRET" };
+    const out: string[] = [];
+    const ok = await runLogout({ config: cfg, store, deps: { log: (l) => out.push(l), http: fakeHttp(500).http } });
+    expect(ok).toBe(false);
+    expect(store.tokens).toBeNull();
+    expect(out.join("\n")).toContain("removed locally only");
+    expect(out.join("\n")).not.toContain("SECRET");
+  });
+  it("clears locally and returns false when there is no revocation endpoint", async () => {
+    const store = new MemoryTokenStore();
+    store.tokens = { accessToken: "AT" };
+    const f = fakeHttp();
+    const out: string[] = [];
+    const ok = await runLogout({ config: { ...cfg, oauthRevocationUrl: undefined }, store, deps: { log: (l) => out.push(l), http: f.http } });
+    expect(ok).toBe(false);
+    expect(f.calls.length).toBe(0);
+    expect(store.tokens).toBeNull();
+    expect(out.join("\n")).toContain("no revocation endpoint");
+  });
+  it("does nothing harmful when not logged in", async () => {
+    const store = new MemoryTokenStore();
+    const f = fakeHttp();
+    expect(await runLogout({ config: cfg, store, deps: { log: () => {}, http: f.http } })).toBe(true);
+    expect(f.calls.length).toBe(0);
   });
 });

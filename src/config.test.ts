@@ -137,15 +137,29 @@ describe("loadConfig - WP_MCP_CONFIG file override", () => {
 });
 
 describe("loadConfig - OAuth", () => {
-  const oauthEnv = { WP_SITE_URL: "https://example.com/", WP_OAUTH_CLIENT_ID: "client-abc" };
-  it("defaults to oauth with endpoint defaults and port", () => {
+  const oauthEnv = { WP_SITE_URL: "https://example.com/", WP_OAUTH_CLIENT_ID: "https://example.com/wp-json/accuweaver-mcp/v1/client" };
+  it("defaults to oauth with optional endpoints, default scope and port", () => {
     const cfg = loadConfig(oauthEnv);
     expect(cfg.authMethod).toBe("oauth");
-    expect(cfg.oauthClientId).toBe("client-abc");
-    expect(cfg.oauthAuthorizeUrl).toBe("https://example.com/oauth/authorize/");
-    expect(cfg.oauthTokenUrl).toBe("https://example.com/oauth/token/");
+    expect(cfg.oauthClientId).toBe("https://example.com/wp-json/accuweaver-mcp/v1/client");
+    expect(cfg.oauthAuthorizeUrl).toBeUndefined();
+    expect(cfg.oauthTokenUrl).toBeUndefined();
+    expect(cfg.oauthRevocationUrl).toBeUndefined();
+    expect(cfg.oauthScope).toBe("read create update delete media");
     expect(cfg.oauthRedirectPort).toBe(53682);
     expect(cfg.username).toBeUndefined();
+  });
+  it("requires the client id to be a URL without echoing it", () => {
+    let msg = "";
+    try { loadConfig({ WP_SITE_URL: "https://example.com", WP_OAUTH_CLIENT_ID: "plain-id-value" }); } catch (e) { msg = (e as Error).message; }
+    expect(msg).toMatch(/WP_OAUTH_CLIENT_ID must be a URL/);
+    expect(msg).not.toContain("plain-id-value");
+  });
+  it("accepts a scope and revocation override", () => {
+    const cfg = loadConfig({ ...oauthEnv, WP_OAUTH_SCOPE: "read", WP_OAUTH_REVOCATION_URL: "https://example.com/revoke" });
+    expect(cfg.oauthScope).toBe("read");
+    expect(cfg.oauthRevocationUrl).toBe("https://example.com/revoke");
+    expect(() => loadConfig({ ...oauthEnv, WP_OAUTH_REVOCATION_URL: "https://evil.example.net/r" })).toThrow(/WP_OAUTH_REVOCATION_URL/);
   });
   it("requires WP_OAUTH_CLIENT_ID", () => {
     expect(() => loadConfig({ WP_SITE_URL: "https://example.com" })).toThrow(/WP_OAUTH_CLIENT_ID/);
@@ -166,15 +180,15 @@ describe("loadConfig - OAuth", () => {
     }
   });
   it("reads oauth keys from the config file", () => {
-    const file = writeTempJson({ oauthClientId: "from-file", oauthRedirectPort: 60001 });
+    const file = writeTempJson({ oauthClientId: "https://example.com/from-file", oauthRedirectPort: 60001 });
     const cfg = loadConfig({ WP_SITE_URL: "https://example.com", WP_MCP_CONFIG: file });
-    expect(cfg.oauthClientId).toBe("from-file");
+    expect(cfg.oauthClientId).toBe("https://example.com/from-file");
     expect(cfg.oauthRedirectPort).toBe(60001);
   });
   it("does not echo a secret value in errors", () => {
     let message = "";
     try {
-      loadConfig({ WP_APP_PASSWORD: "super-secret-value", WP_OAUTH_CLIENT_ID: "c" });
+      loadConfig({ WP_APP_PASSWORD: "super-secret-value", WP_OAUTH_CLIENT_ID: "https://example.com/c" });
     } catch (e) {
       message = (e as Error).message;
     }

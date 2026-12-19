@@ -13,16 +13,21 @@ export interface WPConfig {
   /** Legacy app-password credentials; only set when authMethod is "app-password". */
   username?: string;
   password?: string;
-  /** OAuth client id (not secret). Required when authMethod is "oauth". */
+  /** OAuth client id (not secret): a URL (IndieAuth client document). Required when authMethod is "oauth". */
   oauthClientId?: string;
-  oauthAuthorizeUrl: string;
-  oauthTokenUrl: string;
+  /** Optional endpoint overrides; when unset the endpoints come from discovery. */
+  oauthAuthorizeUrl?: string;
+  oauthTokenUrl?: string;
+  oauthRevocationUrl?: string;
+  oauthScope: string;
   oauthRedirectPort: number;
   allowInsecureHttp: boolean;
   allowPrivateHosts: boolean;
   allowDestructive: boolean;
   allowedHosts?: string[];
 }
+
+const DEFAULT_SCOPE = "read create update delete media";
 
 /**
  * Zod schema for validating raw configuration input.
@@ -42,6 +47,8 @@ const configSchema = z
   oauthClientId: z.string().optional(),
   oauthAuthorizeUrl: z.string().url("WP_OAUTH_AUTHORIZE_URL must be a valid URL").optional(),
   oauthTokenUrl: z.string().url("WP_OAUTH_TOKEN_URL must be a valid URL").optional(),
+  oauthRevocationUrl: z.string().url("WP_OAUTH_REVOCATION_URL must be a valid URL").optional(),
+  oauthScope: z.string().min(1, "WP_OAUTH_SCOPE must not be empty").default(DEFAULT_SCOPE),
   oauthRedirectPort: z
     .number({ error: "WP_OAUTH_REDIRECT_PORT must be an integer between 1024 and 65535" })
     .int("WP_OAUTH_REDIRECT_PORT must be an integer between 1024 and 65535")
@@ -65,6 +72,8 @@ const configSchema = z
     }
     if (!cfg.oauthClientId) {
       ctx.addIssue({ code: "custom", path: ["oauthClientId"], message: "WP_OAUTH_CLIENT_ID is required when WP_AUTH_METHOD=oauth" });
+    } else if (!z.url().safeParse(cfg.oauthClientId).success) {
+      ctx.addIssue({ code: "custom", path: ["oauthClientId"], message: "WP_OAUTH_CLIENT_ID must be a URL (the client document URL)" });
     }
   });
 
@@ -134,6 +143,8 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
   let oauthClientId: string | undefined = env.WP_OAUTH_CLIENT_ID || undefined;
   let oauthAuthorizeUrl: string | undefined = env.WP_OAUTH_AUTHORIZE_URL || undefined;
   let oauthTokenUrl: string | undefined = env.WP_OAUTH_TOKEN_URL || undefined;
+  let oauthRevocationUrl: string | undefined = env.WP_OAUTH_REVOCATION_URL || undefined;
+  let oauthScope: string | undefined = env.WP_OAUTH_SCOPE || undefined;
   let oauthRedirectPort: unknown = env.WP_OAUTH_REDIRECT_PORT ? parsePort(env.WP_OAUTH_REDIRECT_PORT) : undefined;
   let allowInsecureHttp = parseBool(env.WP_ALLOW_INSECURE_HTTP);
   let allowPrivateHosts = parseBool(env.WP_ALLOW_PRIVATE_HOSTS);
@@ -150,6 +161,8 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
     if (fileConfig.oauthClientId !== undefined) oauthClientId = String(fileConfig.oauthClientId);
     if (fileConfig.oauthAuthorizeUrl !== undefined) oauthAuthorizeUrl = String(fileConfig.oauthAuthorizeUrl);
     if (fileConfig.oauthTokenUrl !== undefined) oauthTokenUrl = String(fileConfig.oauthTokenUrl);
+    if (fileConfig.oauthRevocationUrl !== undefined) oauthRevocationUrl = String(fileConfig.oauthRevocationUrl);
+    if (fileConfig.oauthScope !== undefined) oauthScope = String(fileConfig.oauthScope);
     if (fileConfig.oauthRedirectPort !== undefined) oauthRedirectPort = parsePort(String(fileConfig.oauthRedirectPort));
     if (fileConfig.username !== undefined) username = String(fileConfig.username);
     if (fileConfig.password !== undefined) password = String(fileConfig.password);
@@ -183,6 +196,8 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
     oauthClientId,
     oauthAuthorizeUrl,
     oauthTokenUrl,
+    oauthRevocationUrl,
+    oauthScope,
     oauthRedirectPort,
     allowInsecureHttp,
     allowPrivateHosts,
@@ -196,26 +211,26 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
       return `  - ${path}: ${issue.message}`;
     });
     throw new Error(
-      `Configuration validation failed:\n${issues.join("\n")}\n\nRequired environment variables: WP_SITE_URL, WP_OAUTH_CLIENT_ID (or WP_AUTH_METHOD=app-password with WP_USERNAME and WP_APP_PASSWORD)`
+      `Configuration validation failed:\n${issues.join("\n")}\n\nRequired environment variables: WP_SITE_URL, WP_OAUTH_CLIENT_ID (a URL; or WP_AUTH_METHOD=app-password with WP_USERNAME and WP_APP_PASSWORD)`
     );
   }
 
   // Normalize the site URL so endpoint concatenation never yields double slashes.
   const siteUrl0 = result.data.siteUrl.replace(/\/+$/, "");
   const siteOrigin = new URL(siteUrl0).origin;
-  const authorizeUrl = result.data.oauthAuthorizeUrl ?? `${siteUrl0}/oauth/authorize/`;
-  const tokenUrl = result.data.oauthTokenUrl ?? `${siteUrl0}/oauth/token/`;
-  // Endpoints must share the site origin so credentials never go to another host.
-  if (new URL(authorizeUrl).origin !== siteOrigin) {
-    throw new Error("Configuration validation failed:\n  - oauthAuthorizeUrl: WP_OAUTH_AUTHORIZE_URL must have the same origin as WP_SITE_URL");
-  }
-  if (new URL(tokenUrl).origin !== siteOrigin) {
-    throw new Error("Configuration validation failed:\n  - oauthTokenUrl: WP_OAUTH_TOKEN_URL must have the same origin as WP_SITE_URL");
+  // Endpoint overrides must share the site origin so credentials never go to another host.
+  const overrides = [
+    ["oauthAuthorizeUrl", "WP_OAUTH_AUTHORIZE_URL", result.data.oauthAuthorizeUrl],
+    ["oauthTokenUrl", "WP_OAUTH_TOKEN_URL", result.data.oauthTokenUrl],
+    ["oauthRevocationUrl", "WP_OAUTH_REVOCATION_URL", result.data.oauthRevocationUrl],
+  ] as const;
+  for (const [key, envName, value] of overrides) {
+    if (value !== undefined && new URL(value).origin !== siteOrigin) {
+      throw new Error(`Configuration validation failed:\n  - ${key}: ${envName} must have the same origin as WP_SITE_URL`);
+    }
   }
   return {
     ...result.data,
     siteUrl: siteUrl0,
-    oauthAuthorizeUrl: authorizeUrl,
-    oauthTokenUrl: tokenUrl,
   };
 }

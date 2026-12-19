@@ -4,6 +4,7 @@ import { join, resolve } from "node:path";
 import type { WPConfig } from "./config.js";
 import type { StoredTokens, TokenStore } from "./token-store.js";
 import { refreshTokens as defaultRefresh, type TokenResult } from "./oauth.js";
+import { discoverEndpoints, type Endpoints } from "./discovery.js";
 
 export interface AuthProvider {
   /** Authorization header value for the next request. May throw LoginRequiredError. */
@@ -36,7 +37,7 @@ export class AppPasswordProvider implements AuthProvider {
 }
 
 export type RefreshFn = (
-  deps: { config: WPConfig; clientSecret: string },
+  deps: { config: WPConfig; tokenUrl: string; clientSecret?: string | null },
   refreshToken: string
 ) => Promise<TokenResult>;
 
@@ -44,6 +45,7 @@ export interface OAuthProviderDeps {
   config: WPConfig;
   store: TokenStore;
   refresh?: RefreshFn;
+  discover?: (config: WPConfig) => Promise<Endpoints>;
   now?: () => number;
   lockDir?: string;
   sleep?: (ms: number) => Promise<void>;
@@ -57,6 +59,7 @@ export class OAuthProvider implements AuthProvider {
   private readonly config: WPConfig;
   private readonly store: TokenStore;
   private readonly refresh: RefreshFn;
+  private readonly discover: (config: WPConfig) => Promise<Endpoints>;
   private readonly now: () => number;
   private readonly lockPath: string;
   private readonly lockDir: string;
@@ -70,6 +73,7 @@ export class OAuthProvider implements AuthProvider {
     this.config = deps.config;
     this.store = deps.store;
     this.refresh = deps.refresh ?? defaultRefresh;
+    this.discover = deps.discover ?? ((c) => discoverEndpoints(c));
     this.now = deps.now ?? Date.now;
     this.lockDir = deps.lockDir ?? join(homedir(), ".wordpress-mcp");
     this.lockPath = join(this.lockDir, "oauth.lock");
@@ -121,11 +125,12 @@ export class OAuthProvider implements AuthProvider {
         return `Bearer ${latest.accessToken}`;
       }
       const refreshToken = latest.refreshToken ?? current.refreshToken;
+      // The secret is optional: IndieAuth is a public client.
       const clientSecret = await this.store.loadClientSecret();
-      if (!clientSecret) throw new LoginRequiredError();
       let result: TokenResult;
       try {
-        result = await this.refresh({ config: this.config, clientSecret }, refreshToken);
+        const endpoints = await this.discover(this.config);
+        result = await this.refresh({ config: this.config, tokenUrl: endpoints.token, clientSecret }, refreshToken);
       } catch {
         this.failedRefreshToken = refreshToken;
         throw new LoginRequiredError();

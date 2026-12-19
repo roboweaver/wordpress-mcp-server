@@ -6,7 +6,7 @@ import { loadConfig, type WPConfig } from "./config.js";
 import { createWPRequester } from "./wp-client.js";
 import { AppPasswordProvider, OAuthProvider, type AuthProvider } from "./auth.js";
 import { KeychainTokenStore } from "./token-store.js";
-import { runLogin, systemOpenBrowser, ttyPromptSecret } from "./login.js";
+import { runLogin, runLogout, systemOpenBrowser } from "./login.js";
 
 // ================ INTERFACES ================
 
@@ -1960,7 +1960,6 @@ async function main() {
         deps: {
           log: (line) => console.error(line),
           openBrowser: systemOpenBrowser,
-          promptSecret: ttyPromptSecret,
           env: process.env,
           noBrowser: process.argv.includes("--no-browser"),
         },
@@ -1968,6 +1967,19 @@ async function main() {
       process.exit(0);
     } catch (error) {
       console.error(error instanceof Error ? error.message : "Login failed.");
+      process.exit(1);
+    }
+  }
+  if (process.argv[2] === "logout") {
+    try {
+      const revoked = await runLogout({
+        config,
+        store: new KeychainTokenStore(config.siteUrl),
+        deps: { log: (line) => console.error(line) },
+      });
+      process.exit(revoked ? 0 : 1);
+    } catch (error) {
+      console.error(error instanceof Error ? error.message : "Logout failed.");
       process.exit(1);
     }
   }

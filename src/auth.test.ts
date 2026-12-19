@@ -8,7 +8,7 @@ import { MemoryTokenStore } from "./token-store.js";
 
 const config = {
   siteUrl: "https://example.com", authMethod: "oauth", oauthClientId: "cid",
-  oauthAuthorizeUrl: "https://example.com/oauth/authorize/", oauthTokenUrl: "https://example.com/oauth/token/",
+  oauthScope: "read",
   oauthRedirectPort: 53682, allowInsecureHttp: false, allowPrivateHosts: false, allowDestructive: false,
 } as WPConfig;
 
@@ -16,18 +16,19 @@ let dir: string;
 let store: MemoryTokenStore;
 let now: number;
 let calls: string[];
+let deps: { tokenUrl?: string; secret?: string | null }[];
 let refreshImpl: RefreshFn;
 
 function provider() {
-  return new OAuthProvider({ config, store, refresh: (d, r) => { calls.push(r); return refreshImpl(d, r); }, now: () => now, lockDir: dir, sleep: async () => {} });
+  return new OAuthProvider({ config, store, discover: async () => ({ authorize: "https://example.com/a", token: "https://example.com/t" }), refresh: (d, r) => { calls.push(r); deps.push({ tokenUrl: d.tokenUrl, secret: d.clientSecret }); return refreshImpl(d, r); }, now: () => now, lockDir: dir, sleep: async () => {} });
 }
 
 beforeEach(() => {
   dir = mkdtempSync(join(tmpdir(), "wp-auth-"));
   store = new MemoryTokenStore();
-  store.clientSecret = "cs";
-  now = 1_000_000;
+    now = 1_000_000;
   calls = [];
+  deps = [];
   refreshImpl = async () => ({ accessToken: "NEW", refreshToken: "RT-NEW", expiresAt: now + 3_600_000 });
 });
 afterEach(() => rmSync(dir, { recursive: true, force: true }));
@@ -63,6 +64,26 @@ describe("OAuthProvider", () => {
     expect(existsSync(join(dir, "oauth.lock"))).toBe(false);
   });
 
+  it("refreshes with no client secret using the discovered token URL", async () => {
+    store.tokens = { accessToken: "AT", refreshToken: "RT", expiresAt: now - 1 };
+    expect(await provider().getAuthHeader()).toBe("Bearer NEW");
+    expect(deps).toEqual([{ tokenUrl: "https://example.com/t", secret: null }]);
+  });
+  it("a revoked refresh token gives LoginRequiredError once, with no retry loop", async () => {
+    refreshImpl = async () => { throw new Error("Token request failed (status 400, invalid_grant)"); };
+    store.tokens = { accessToken: "AT", refreshToken: "RT", expiresAt: now + 3_600_000 };
+    const p = provider();
+    await expect(p.onUnauthorized("Bearer AT")).rejects.toBeInstanceOf(LoginRequiredError);
+    await expect(p.onUnauthorized("Bearer AT")).rejects.toBeInstanceOf(LoginRequiredError);
+    await expect(p.getAuthHeader()).rejects.toBeInstanceOf(LoginRequiredError);
+    expect(calls.length).toBe(1);
+  });
+  it("a failed discovery is a login-required error without calling refresh", async () => {
+    const p = new OAuthProvider({ config, store, refresh: async () => { calls.push("x"); return { accessToken: "N" }; }, discover: async () => { throw new Error("nope"); }, now: () => now, lockDir: dir, sleep: async () => {} });
+    store.tokens = { accessToken: "AT", refreshToken: "RT", expiresAt: now - 1 };
+    await expect(p.getAuthHeader()).rejects.toBeInstanceOf(LoginRequiredError);
+    expect(calls.length).toBe(0);
+  });
   it("10 concurrent callers trigger one refresh", async () => {
     store.tokens = { accessToken: "AT", refreshToken: "RT", expiresAt: now - 1 };
     const p = provider();

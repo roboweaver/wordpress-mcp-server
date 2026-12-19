@@ -47,15 +47,17 @@ export function redirectUri(config: Pick<WPConfig, "oauthRedirectPort">): string
 }
 
 export function buildAuthorizeUrl(
-  config: Pick<WPConfig, "oauthAuthorizeUrl" | "oauthClientId" | "oauthRedirectPort">,
+  config: Pick<WPConfig, "oauthClientId" | "oauthRedirectPort" | "oauthScope">,
+  authorizeUrl: string,
   state: string,
   challenge: string
 ): string {
-  const url = new URL(config.oauthAuthorizeUrl);
+  const url = new URL(authorizeUrl);
   url.searchParams.set("response_type", "code");
   url.searchParams.set("client_id", config.oauthClientId ?? "");
   url.searchParams.set("redirect_uri", redirectUri(config));
   url.searchParams.set("state", state);
+  if (config.oauthScope) url.searchParams.set("scope", config.oauthScope);
   url.searchParams.set("code_challenge", challenge);
   url.searchParams.set("code_challenge_method", "S256");
   return url.toString();
@@ -76,26 +78,36 @@ export function parseTokenResponse(data: unknown, now: number = Date.now()): Tok
   return result;
 }
 
-interface TokenRequestDeps {
+export interface TokenRequestDeps {
   config: WPConfig;
-  clientSecret: string;
+  /** Resolved token endpoint (from discovery or override). */
+  tokenUrl: string;
+  /** Optional: the IndieAuth flow uses a public client and sends none. */
+  clientSecret?: string | null;
   http?: HttpPost;
   now?: () => number;
 }
 
-async function tokenRequest(deps: TokenRequestDeps, params: Record<string, string>): Promise<TokenResult> {
-  const { config, http: client = defaultHttp, now = Date.now } = deps;
-  await validateTarget(config.oauthTokenUrl, config);
+/** POSTs a form without following redirects; errors carry only a status and a safe error code. */
+async function postForm(
+  what: string,
+  deps: { config: WPConfig; http?: HttpPost },
+  url: string,
+  params: Record<string, string>,
+  clientSecret?: string | null
+): Promise<{ status: number; data: any }> {
+  const { config, http: client = defaultHttp } = deps;
+  await validateTarget(url, config);
   const body = new URLSearchParams({
     ...params,
     client_id: config.oauthClientId ?? "",
-    client_secret: deps.clientSecret,
+    ...(clientSecret ? { client_secret: clientSecret } : {}),
   }).toString();
   let res: { status: number; data: any };
   try {
     res = await client({
       method: "POST",
-      url: config.oauthTokenUrl,
+      url,
       data: body,
       headers: { "Content-Type": "application/x-www-form-urlencoded", Accept: "application/json" },
       maxRedirects: 0,
@@ -105,14 +117,28 @@ async function tokenRequest(deps: TokenRequestDeps, params: Record<string, strin
     if (axios.isAxiosError(error) && error.response) {
       const raw = (error.response.data as any)?.error;
       const code = typeof raw === "string" && /^[a-z_]{1,40}$/.test(raw) ? raw : undefined;
-      throw new Error(`Token request failed (status ${error.response.status}${code ? `, ${code}` : ""})`);
+      throw new Error(`${what} failed (status ${error.response.status}${code ? `, ${code}` : ""})`);
     }
-    throw new Error("Token request failed: no response received from the WordPress site.");
+    throw new Error(`${what} failed: no response received from the WordPress site.`);
   }
   if (res.status < 200 || res.status >= 300) {
-    throw new Error(`Token request failed (status ${res.status})`);
+    throw new Error(`${what} failed (status ${res.status})`);
   }
-  return parseTokenResponse(res.data, now());
+  return res;
+}
+
+async function tokenRequest(deps: TokenRequestDeps, params: Record<string, string>): Promise<TokenResult> {
+  const res = await postForm("Token request", deps, deps.tokenUrl, params, deps.clientSecret);
+  return parseTokenResponse(res.data, (deps.now ?? Date.now)());
+}
+
+/** RFC 7009 token revocation. No retry; the caller decides what a failure means. */
+export async function revokeToken(
+  deps: { config: WPConfig; revocationUrl: string; clientSecret?: string | null; http?: HttpPost },
+  token: string,
+  hint: "access_token" | "refresh_token"
+): Promise<void> {
+  await postForm("Token revocation", deps, deps.revocationUrl, { token, token_type_hint: hint }, deps.clientSecret);
 }
 
 export function exchangeCode(

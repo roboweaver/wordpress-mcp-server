@@ -5,7 +5,7 @@ import type { AddressInfo } from "node:net";
 import type { WPConfig } from "./config.js";
 import {
   challengeFor, generatePkce, buildAuthorizeUrl, exchangeCode, refreshTokens,
-  parseTokenResponse, runLoopbackLogin,
+  parseTokenResponse, runLoopbackLogin, revokeToken,
 } from "./oauth.js";
 
 const SECRET = "client-secret-XYZ";
@@ -30,7 +30,7 @@ async function fakeTokenServer(handler: (body: URLSearchParams, res: http.Server
 function cfg(tokenUrl: string, over: Partial<WPConfig> = {}): WPConfig {
   return {
     siteUrl: new URL(tokenUrl).origin, authMethod: "oauth", oauthClientId: "cid",
-    oauthAuthorizeUrl: new URL(tokenUrl).origin + "/oauth/authorize/", oauthTokenUrl: tokenUrl,
+    oauthScope: "read create update delete media",
     oauthRedirectPort: 53682, allowInsecureHttp: true, allowPrivateHosts: true, allowDestructive: false, ...over,
   };
 }
@@ -51,12 +51,13 @@ describe("PKCE and URLs", () => {
     expect(challengeFor(p.verifier)).toBe(p.challenge);
   });
   it("builds an authorize URL with S256 and state", () => {
-    const u = new URL(buildAuthorizeUrl(cfg("http://127.0.0.1:1/oauth/token/"), "st8", "chal"));
+    const u = new URL(buildAuthorizeUrl(cfg("http://127.0.0.1:1/oauth/token/"), "http://127.0.0.1:1/auth", "st8", "chal"));
     expect(u.searchParams.get("code_challenge_method")).toBe("S256");
     expect(u.searchParams.get("code_challenge")).toBe("chal");
     expect(u.searchParams.get("state")).toBe("st8");
     expect(u.searchParams.get("redirect_uri")).toBe("http://127.0.0.1:53682/callback");
     expect(u.searchParams.get("response_type")).toBe("code");
+    expect(u.searchParams.get("scope")).toBe("read create update delete media");
   });
 });
 
@@ -79,17 +80,25 @@ describe("token endpoint", () => {
     const s = await fakeTokenServer((_b, res) => {
       res.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify({ access_token: "AT", token_type: "Bearer", expires_in: 3600 }));
     });
-    const r = await exchangeCode({ config: cfg(s.url), clientSecret: SECRET }, CODE, "verifier-1");
+    const r = await exchangeCode({ config: cfg(s.url), tokenUrl: s.url, clientSecret: SECRET }, CODE, "verifier-1");
     expect(r.accessToken).toBe("AT");
     expect(s.bodies[0].get("grant_type")).toBe("authorization_code");
     expect(s.bodies[0].get("code_verifier")).toBe("verifier-1");
     expect(s.bodies[0].get("client_secret")).toBe(SECRET);
   });
+  it("omits client_secret when none is given", async () => {
+    const s = await fakeTokenServer((_b, res) => {
+      res.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify({ access_token: "AT", token_type: "Bearer" }));
+    });
+    await exchangeCode({ config: cfg(s.url), tokenUrl: s.url }, CODE, "v");
+    expect(s.bodies[0].has("client_secret")).toBe(false);
+    expect(s.bodies[0].get("client_id")).toBe("cid");
+  });
   it("refreshes", async () => {
     const s = await fakeTokenServer((_b, res) => {
       res.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify({ access_token: "AT2", refresh_token: "RT2", token_type: "bearer", expires_in: 60 }));
     });
-    const r = await refreshTokens({ config: cfg(s.url), clientSecret: SECRET }, "RT1");
+    const r = await refreshTokens({ config: cfg(s.url), tokenUrl: s.url, clientSecret: SECRET }, "RT1");
     expect(r.refreshToken).toBe("RT2");
     expect(s.bodies[0].get("grant_type")).toBe("refresh_token");
   });
@@ -99,29 +108,55 @@ describe("token endpoint", () => {
         res.writeHead(400, { "Content-Type": "application/json" }).end(JSON.stringify({ error: code, error_description: `leak ${SECRET} ${CODE} verifier-1` }));
       });
       let msg = "";
-      try { await exchangeCode({ config: cfg(s.url), clientSecret: SECRET }, CODE, "verifier-1"); } catch (e) { msg = (e as Error).message; }
+      try { await exchangeCode({ config: cfg(s.url), tokenUrl: s.url, clientSecret: SECRET }, CODE, "verifier-1"); } catch (e) { msg = (e as Error).message; }
       expect(msg).toBe(`Token request failed (status 400, ${code})`);
       for (const v of [SECRET, CODE, "verifier-1"]) expect(msg).not.toContain(v);
     });
   }
   it("omits error codes that do not match the safe pattern", async () => {
     const s = await fakeTokenServer((_b, res) => { res.writeHead(500, { "Content-Type": "application/json" }).end(JSON.stringify({ error: "Bad <Thing> " + SECRET })); });
-    await expect(refreshTokens({ config: cfg(s.url), clientSecret: SECRET }, "r")).rejects.toThrow(/^Token request failed \(status 500\)$/);
+    await expect(refreshTokens({ config: cfg(s.url), tokenUrl: s.url, clientSecret: SECRET }, "r")).rejects.toThrow(/^Token request failed \(status 500\)$/);
   });
   it("does not follow redirects", async () => {
     let hits = 0;
     const target = await fakeTokenServer((_b, res) => { hits++; res.writeHead(200).end("{}"); });
     const s = await fakeTokenServer((_b, res) => { res.writeHead(302, { Location: target.url }).end(); });
-    await expect(refreshTokens({ config: cfg(s.url), clientSecret: SECRET }, "r")).rejects.toThrow(/status 302/);
+    await expect(refreshTokens({ config: cfg(s.url), tokenUrl: s.url, clientSecret: SECRET }, "r")).rejects.toThrow(/status 302/);
     expect(hits).toBe(0);
   });
   it("rejects http token URL when insecure http is not allowed", async () => {
     const s = await fakeTokenServer((_b, res) => { res.writeHead(200).end("{}"); });
-    await expect(refreshTokens({ config: cfg(s.url, { allowInsecureHttp: false }), clientSecret: SECRET }, "r")).rejects.toThrow(/HTTPS is required/);
+    await expect(refreshTokens({ config: cfg(s.url, { allowInsecureHttp: false }), tokenUrl: s.url, clientSecret: SECRET }, "r")).rejects.toThrow(/HTTPS is required/);
     expect(s.bodies.length).toBe(0);
   });
 });
 
+describe("revokeToken", () => {
+  it("posts token, hint and client_id", async () => {
+    const s = await fakeTokenServer((_b, res) => { res.writeHead(200).end(); });
+    await revokeToken({ config: cfg(s.url), revocationUrl: s.url }, "RT-1", "refresh_token");
+    expect(s.bodies[0].get("token")).toBe("RT-1");
+    expect(s.bodies[0].get("token_type_hint")).toBe("refresh_token");
+    expect(s.bodies[0].get("client_id")).toBe("cid");
+    expect(s.bodies[0].has("client_secret")).toBe(false);
+  });
+  it("sanitizes failures", async () => {
+    const s = await fakeTokenServer((_b, res) => {
+      res.writeHead(400, { "Content-Type": "application/json" }).end(JSON.stringify({ error: "invalid_request", error_description: "leak RT-9" }));
+    });
+    let msg = "";
+    try { await revokeToken({ config: cfg(s.url), revocationUrl: s.url }, "RT-9", "access_token"); } catch (e) { msg = (e as Error).message; }
+    expect(msg).toBe("Token revocation failed (status 400, invalid_request)");
+    expect(msg).not.toContain("RT-9");
+  });
+  it("does not follow redirects", async () => {
+    let hits = 0;
+    const target = await fakeTokenServer((_b, res) => { hits++; res.writeHead(200).end(); });
+    const s = await fakeTokenServer((_b, res) => { res.writeHead(302, { Location: target.url }).end(); });
+    await expect(revokeToken({ config: cfg(s.url), revocationUrl: s.url }, "t", "access_token")).rejects.toThrow(/status 302/);
+    expect(hits).toBe(0);
+  });
+});
 describe("loopback listener", () => {
   it("resolves with the code when state matches", async () => {
     const port = await freePort();
