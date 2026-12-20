@@ -150,7 +150,7 @@ describe("runLogout", () => {
     store.tokens = { accessToken: "AT" };
     const f = fakeHttp();
     const out: string[] = [];
-    const ok = await runLogout({ config: { ...cfg, oauthRevocationUrl: undefined }, store, deps: { log: (l) => out.push(l), http: f.http } });
+    const ok = await runLogout({ config: { ...cfg, oauthRevocationUrl: undefined }, store, deps: { log: (l) => out.push(l), http: f.http, discover: async () => ({ authorize: "https://example.com/a", token: "https://example.com/t" }) } });
     expect(ok).toBe(false);
     expect(f.calls.length).toBe(0);
     expect(store.tokens).toBeNull();

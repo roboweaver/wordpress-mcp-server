@@ -66,6 +66,16 @@ describe("discoverEndpoints", () => {
     expect(e).toEqual({ authorize: `${SITE}/a`, token: `${SITE}/t`, revocation: `${SITE}/r` });
     expect(f.urls.length).toBe(0);
   });
+  it("with authorize and token overridden but no revocation override, discovery supplies revocation", async () => {
+    const f = fake({ ...LINK, [`${SITE}/wp-json/indieauth/1.0/metadata`]: { status: 200, data: { ...META, revocation_endpoint: `${SITE}/rev` } } });
+    const e = await discoverEndpoints({ ...cfg, oauthAuthorizeUrl: `${SITE}/a`, oauthTokenUrl: `${SITE}/t` }, { http: f.http, cache });
+    expect(e).toEqual({ authorize: `${SITE}/a`, token: `${SITE}/t`, revocation: `${SITE}/rev` });
+  });
+  it("a discovery failure is not fatal when authorize and token are overridden", async () => {
+    const f = fake({});
+    const e = await discoverEndpoints({ ...cfg, oauthAuthorizeUrl: `${SITE}/a`, oauthTokenUrl: `${SITE}/t` }, { http: f.http, cache });
+    expect(e).toEqual({ authorize: `${SITE}/a`, token: `${SITE}/t`, revocation: undefined });
+  });
   it("a partial override wins over the discovered value for that endpoint only", async () => {
     const f = fake({ ...LINK, [`${SITE}/wp-json/indieauth/1.0/metadata`]: { status: 200, data: META } });
     const e = await discoverEndpoints({ ...cfg, oauthTokenUrl: `${SITE}/custom/token` }, { http: f.http, cache });

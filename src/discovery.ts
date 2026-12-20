@@ -156,11 +156,13 @@ async function discover(config: DiscoveryConfig, http: HttpGet): Promise<Endpoin
 
 /**
  * Resolves the authorize/token/revocation endpoints. Explicit config overrides win;
- * discovery runs only when an override is missing and its result is cached per process.
+ * discovery runs unless authorize, token and revocation are all overridden; its result is cached per process.
  */
 export async function discoverEndpoints(config: DiscoveryConfig, deps: DiscoveryDeps = {}): Promise<Endpoints> {
   const { authorize, token } = { authorize: config.oauthAuthorizeUrl, token: config.oauthTokenUrl };
-  if (authorize && token) return { authorize, token, revocation: config.oauthRevocationUrl };
+  if (authorize && token && config.oauthRevocationUrl) {
+    return { authorize, token, revocation: config.oauthRevocationUrl };
+  }
 
   const cache = deps.cache ?? moduleCache;
   const key = config.siteUrl;
@@ -171,7 +173,14 @@ export async function discoverEndpoints(config: DiscoveryConfig, deps: Discovery
     // Do not cache failures: a later call may succeed.
     pending.catch(() => cache.delete(key));
   }
-  const found = await pending;
+  let found: Endpoints;
+  try {
+    found = await pending;
+  } catch (e) {
+    // With both main endpoints overridden, only revocation is missing; that is not fatal.
+    if (authorize && token) return { authorize, token, revocation: config.oauthRevocationUrl };
+    throw e;
+  }
   return {
     authorize: authorize ?? found.authorize,
     token: token ?? found.token,
