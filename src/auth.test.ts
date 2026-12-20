@@ -1,0 +1,296 @@
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
+import { mkdtempSync, rmSync, writeFileSync, utimesSync, existsSync, readFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { promises as fsp } from "node:fs";
+import type { WPConfig } from "./config.js";
+import { EndpointError } from "./oauth.js";
+import { AppPasswordProvider, LoginRequiredError, OAuthProvider, type RefreshFn } from "./auth.js";
+import { MemoryTokenStore } from "./token-store.js";
+
+const config = {
+  siteUrl: "https://example.com", authMethod: "oauth", oauthClientId: "cid",
+  oauthScope: "read",
+  oauthRedirectPort: 53682, allowInsecureHttp: false, allowPrivateHosts: false, allowDestructive: false,
+} as WPConfig;
+
+let dir: string;
+let store: MemoryTokenStore;
+let now: number;
+let calls: string[];
+let deps: { tokenUrl?: string; secret?: string | null }[];
+let refreshImpl: RefreshFn;
+
+function provider() {
+  return new OAuthProvider({ config, store, discover: async () => ({ authorize: "https://example.com/a", token: "https://example.com/t" }), refresh: (d, r) => { calls.push(r); deps.push({ tokenUrl: d.tokenUrl, secret: d.clientSecret }); return refreshImpl(d, r); }, now: () => now, lockDir: dir, sleep: async () => {} });
+}
+
+beforeEach(() => {
+  dir = mkdtempSync(join(tmpdir(), "wp-auth-"));
+  store = new MemoryTokenStore();
+    now = 1_000_000;
+  calls = [];
+  deps = [];
+  refreshImpl = async () => ({ accessToken: "NEW", refreshToken: "RT-NEW", expiresAt: now + 3_600_000 });
+});
+afterEach(() => rmSync(dir, { recursive: true, force: true }));
+
+describe("OAuthProvider", () => {
+  it("returns a valid token header", async () => {
+    store.tokens = { accessToken: "AT", expiresAt: now + 3_600_000 };
+    expect(await provider().getAuthHeader()).toBe("Bearer AT");
+  });
+
+  it("throws LoginRequiredError with no tokens and makes no network calls", async () => {
+    await expect(provider().getAuthHeader()).rejects.toBeInstanceOf(LoginRequiredError);
+    expect(calls.length).toBe(0);
+  });
+
+  it("login-required message names the login command and has no secrets", async () => {
+    store.tokens = null;
+    const err = await provider().getAuthHeader().catch((e) => e as Error);
+    expect(err.message).toMatch(/Run: node .* login$/);
+  });
+
+  it("expired token without refresh token throws without network", async () => {
+    store.tokens = { accessToken: "AT", expiresAt: now - 1 };
+    await expect(provider().getAuthHeader()).rejects.toBeInstanceOf(LoginRequiredError);
+    expect(calls.length).toBe(0);
+  });
+
+  it("expired token with refresh token refreshes once and persists", async () => {
+    store.tokens = { accessToken: "AT", refreshToken: "RT", expiresAt: now - 1 };
+    expect(await provider().getAuthHeader()).toBe("Bearer NEW");
+    expect(calls).toEqual(["RT"]);
+    expect(store.tokens).toMatchObject({ accessToken: "NEW", refreshToken: "RT-NEW" });
+    expect(existsSync(join(dir, "oauth.lock"))).toBe(false);
+  });
+
+  it("refreshes with no client secret using the discovered token URL", async () => {
+    store.tokens = { accessToken: "AT", refreshToken: "RT", expiresAt: now - 1 };
+    expect(await provider().getAuthHeader()).toBe("Bearer NEW");
+    expect(deps).toEqual([{ tokenUrl: "https://example.com/t", secret: null }]);
+  });
+  it("a revoked refresh token gives LoginRequiredError once, with no retry loop", async () => {
+    refreshImpl = async () => { throw new EndpointError("Token request failed (status 400, invalid_grant)", 400, "invalid_grant"); };
+    store.tokens = { accessToken: "AT", refreshToken: "RT", expiresAt: now + 3_600_000 };
+    const p = provider();
+    await expect(p.onUnauthorized("Bearer AT")).rejects.toBeInstanceOf(LoginRequiredError);
+    await expect(p.onUnauthorized("Bearer AT")).rejects.toBeInstanceOf(LoginRequiredError);
+    await expect(p.getAuthHeader()).rejects.toBeInstanceOf(LoginRequiredError);
+    expect(calls.length).toBe(1);
+  });
+  it("a failed discovery is a retryable error, not a latched login-required", async () => {
+    let fail = true;
+    const p = new OAuthProvider({ config, store, refresh: async (_d, r) => { calls.push(r); return { accessToken: "N", expiresAt: now + 3_600_000 }; }, discover: async () => { if (fail) throw new Error("nope"); return { authorize: "https://example.com/a", token: "https://example.com/t" }; }, now: () => now, lockDir: dir, sleep: async () => {} });
+    store.tokens = { accessToken: "AT", refreshToken: "RT", expiresAt: now - 1 };
+    const err = await p.getAuthHeader().catch((e) => e as Error);
+    expect(err).not.toBeInstanceOf(LoginRequiredError);
+    expect(calls.length).toBe(0);
+    fail = false;
+    expect(await p.getAuthHeader()).toBe("Bearer N");
+  });
+  it.each([
+    ["a timeout", new Error("Token request failed: no response received from the WordPress site.")],
+    ["a 503", new EndpointError("Token request failed (status 503)", 503)],
+    ["a 400 without an OAuth error code", new EndpointError("Token request failed (status 400)", 400)],
+    ["a 400 invalid_request", new EndpointError("Token request failed (status 400, invalid_request)", 400, "invalid_request")],
+  ])("%s does not latch login-required and can be retried", async (_n, failure) => {
+    let first = true;
+    refreshImpl = async () => { if (first) { first = false; throw failure; } return { accessToken: "NEW", refreshToken: "RT-NEW", expiresAt: now + 3_600_000 }; };
+    store.tokens = { accessToken: "AT", refreshToken: "RT", expiresAt: now - 1 };
+    const p = provider();
+    const err = await p.getAuthHeader().catch((e) => e as Error);
+    expect(err).not.toBeInstanceOf(LoginRequiredError);
+    expect(err.message).not.toMatch(/RT|AT/);
+    expect(await p.getAuthHeader()).toBe("Bearer NEW");
+    expect(calls).toEqual(["RT", "RT"]);
+  });
+  it("a 401 invalid_grant latches login-required", async () => {
+    refreshImpl = async () => { throw new EndpointError("Token request failed (status 401, invalid_grant)", 401, "invalid_grant"); };
+    store.tokens = { accessToken: "AT", refreshToken: "RT", expiresAt: now - 1 };
+    const p = provider();
+    await expect(p.getAuthHeader()).rejects.toBeInstanceOf(LoginRequiredError);
+    await expect(p.getAuthHeader()).rejects.toBeInstanceOf(LoginRequiredError);
+    expect(calls.length).toBe(1);
+  });
+  it("discovery runs before the lock is taken", async () => {
+    let lockedDuringDiscovery: boolean | null = null;
+    const p = new OAuthProvider({ config, store, refresh: refreshImpl, discover: async () => { lockedDuringDiscovery = existsSync(join(dir, "oauth.lock")); return { authorize: "https://example.com/a", token: "https://example.com/t" }; }, now: () => now, lockDir: dir, sleep: async () => {} });
+    store.tokens = { accessToken: "AT", refreshToken: "RT", expiresAt: now - 1 };
+    await p.getAuthHeader();
+    expect(lockedDuringDiscovery).toBe(false);
+  });
+  it("keeps rotated tokens in memory when the Keychain save fails, and warns without secrets", async () => {
+    store.tokens = { accessToken: "AT", refreshToken: "RT", expiresAt: now - 1 };
+    store.save = async () => { throw new Error("keychain locked: RT-NEW"); };
+    const warned: string[] = [];
+    const spy = vi.spyOn(console, "error").mockImplementation((...a: unknown[]) => { warned.push(a.join(" ")); });
+    try {
+      const p = provider();
+      expect(await p.getAuthHeader()).toBe("Bearer NEW");
+      // Next call uses the in-memory tokens, not the old stored ones, and does not refresh again.
+      expect(await p.getAuthHeader()).toBe("Bearer NEW");
+      expect(calls).toEqual(["RT"]);
+      expect(warned.length).toBe(1);
+      expect(warned[0]).toMatch(/could not save/i);
+      expect(warned[0]).not.toMatch(/RT-NEW|NEW"|keychain locked/);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+  it("prefers newer stored tokens over unsaved in-memory ones", async () => {
+    store.tokens = { accessToken: "AT", refreshToken: "RT", expiresAt: now - 1 };
+    const realSave = store.save.bind(store);
+    store.save = async () => { throw new Error("x"); };
+    const spy = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const p = provider();
+      await p.getAuthHeader();
+      store.save = realSave;
+      store.tokens = { accessToken: "LOGIN2", refreshToken: "RT2", expiresAt: now + 3_600_000 };
+      expect(await p.getAuthHeader()).toBe("Bearer LOGIN2");
+    } finally {
+      spy.mockRestore();
+    }
+  });
+  it("10 concurrent callers trigger one refresh", async () => {
+    store.tokens = { accessToken: "AT", refreshToken: "RT", expiresAt: now - 1 };
+    const p = provider();
+    const headers = await Promise.all(Array.from({ length: 10 }, () => p.getAuthHeader()));
+    expect(new Set(headers)).toEqual(new Set(["Bearer NEW"]));
+    expect(calls.length).toBe(1);
+  });
+
+  it("a refused refresh throws LoginRequiredError and is not retried", async () => {
+    refreshImpl = async () => { throw new EndpointError("Token request failed (status 400, invalid_grant)", 400, "invalid_grant"); };
+    store.tokens = { accessToken: "AT", refreshToken: "RT", expiresAt: now - 1 };
+    const p = provider();
+    await expect(p.getAuthHeader()).rejects.toBeInstanceOf(LoginRequiredError);
+    await expect(p.getAuthHeader()).rejects.toBeInstanceOf(LoginRequiredError);
+    expect(calls.length).toBe(1);
+  });
+
+  it("onUnauthorized refreshes once and returns the new header", async () => {
+    store.tokens = { accessToken: "AT", refreshToken: "RT", expiresAt: now + 3_600_000 };
+    const p = provider();
+    expect(await p.getAuthHeader()).toBe("Bearer AT");
+    expect(await p.onUnauthorized("Bearer AT")).toBe("Bearer NEW");
+    expect(calls.length).toBe(1);
+  });
+
+  it("onUnauthorized without a refresh token throws, then makes no further calls", async () => {
+    store.tokens = { accessToken: "AT", expiresAt: now + 3_600_000 };
+    const p = provider();
+    await expect(p.onUnauthorized("Bearer AT")).rejects.toBeInstanceOf(LoginRequiredError);
+    await expect(p.getAuthHeader()).rejects.toBeInstanceOf(LoginRequiredError);
+    expect(calls.length).toBe(0);
+  });
+
+  it("picks up a newly stored token without restart", async () => {
+    store.tokens = { accessToken: "AT", expiresAt: now + 3_600_000 };
+    const p = provider();
+    await expect(p.onUnauthorized("Bearer AT")).rejects.toBeInstanceOf(LoginRequiredError);
+    store.tokens = { accessToken: "AT2", expiresAt: now + 3_600_000 };
+    expect(await p.getAuthHeader()).toBe("Bearer AT2");
+  });
+
+  it("a transient refresh failure after a 401 does not latch login-required", async () => {
+    store.tokens = { accessToken: "AT", refreshToken: "RT", expiresAt: now + 3_600_000 };
+    refreshImpl = async () => { throw new EndpointError("boom", 503); };
+    const p = provider();
+    await expect(p.onUnauthorized("Bearer AT")).rejects.toThrow(/temporary failure/);
+    refreshImpl = async () => ({ accessToken: "NEW", refreshToken: "R2", expiresAt: now + 3_600_000 });
+    expect(await p.getAuthHeader()).toBe("Bearer NEW");
+  });
+  it("a rejected access token without a refresh token still requires login", async () => {
+    store.tokens = { accessToken: "AT", expiresAt: now + 3_600_000 };
+    const p = provider();
+    await expect(p.onUnauthorized("Bearer AT")).rejects.toBeInstanceOf(LoginRequiredError);
+    await expect(p.getAuthHeader()).rejects.toBeInstanceOf(LoginRequiredError);
+  });
+  it("waits longer than the longest lock hold and treats the lock as stale only after the wait", async () => {
+    const lock = join(dir, "oauth.lock");
+    writeFileSync(lock, "other");
+    store.tokens = { accessToken: "AT", refreshToken: "RT", expiresAt: now - 1 };
+    let slept = 0;
+    const p = new OAuthProvider({ config, store, refresh: refreshImpl, discover: async () => ({ authorize: "a", token: "https://example.com/t" }), now: () => now, lockDir: dir, sleep: async () => { slept++; if (slept === 10) rmSync(lock); } });
+    expect(await p.getAuthHeader()).toBe("Bearer NEW");
+  });
+  it("gives up on a stale lock with a leftover fresh claim file instead of spinning", async () => {
+    const lock = join(dir, "oauth.lock");
+    writeFileSync(lock, "");
+    const old = new Date(Date.now() - 240_000);
+    utimesSync(lock, old, old);
+    writeFileSync(join(dir, "oauth.lock.claim"), "");
+    store.tokens = { accessToken: "AT", refreshToken: "RT", expiresAt: now - 1 };
+    const p = new OAuthProvider({ config, store, refresh: refreshImpl, discover: async () => ({ authorize: "a", token: "https://example.com/t" }), now: () => now, lockDir: dir, sleep: async () => {}, lockWaitMs: 0 });
+    await expect(p.getAuthHeader()).rejects.toThrow(/busy/);
+  });
+  it("sleeps and exits at the deadline when a stale takeover cannot make progress", async () => {
+    const lock = join(dir, "oauth.lock");
+    writeFileSync(lock, "");
+    const old = new Date(Date.now() - 10 * 60_000);
+    utimesSync(lock, old, old);
+    store.tokens = { accessToken: "AT", refreshToken: "RT", expiresAt: now - 1 };
+    const realWrite = fsp.writeFile;
+    // The claim file can never be created (e.g. EACCES), so every takeover fails without removing the lock.
+    const spy = vi.spyOn(fsp, "writeFile").mockImplementation(((path: any, ...rest: any[]) =>
+      String(path).endsWith(".claim") ? Promise.reject(Object.assign(new Error("denied"), { code: "EACCES" })) : (realWrite as any)(path, ...rest)) as any);
+    let sleeps = 0;
+    const p = new OAuthProvider({ config, store, refresh: refreshImpl, discover: async () => ({ authorize: "a", token: "https://example.com/t" }), now: () => now, lockDir: dir, lockWaitMs: 200, sleep: async (ms) => { sleeps++; expect(ms).toBeGreaterThanOrEqual(100); await new Promise((r) => setTimeout(r, 20)); } });
+    try {
+      await expect(p.getAuthHeader()).rejects.toThrow(/busy/);
+    } finally {
+      spy.mockRestore();
+    }
+    expect(sleeps).toBeGreaterThan(0);
+    expect(sleeps).toBeLessThan(50);
+  });
+  it("takes over a stale lock file", async () => {
+    const lock = join(dir, "oauth.lock");
+    writeFileSync(lock, "");
+    const old = new Date(Date.now() - 240_000);
+    utimesSync(lock, old, old);
+    store.tokens = { accessToken: "AT", refreshToken: "RT", expiresAt: now - 1 };
+    expect(await provider().getAuthHeader()).toBe("Bearer NEW");
+  });
+
+  it("does not release a lock now owned by someone else", async () => {
+    const lock = join(dir, "oauth.lock");
+    refreshImpl = async () => { writeFileSync(lock, "someone-else"); return { accessToken: "NEW", refreshToken: "R2", expiresAt: now + 3_600_000 }; };
+    store.tokens = { accessToken: "AT", refreshToken: "RT", expiresAt: now - 1 };
+    expect(await provider().getAuthHeader()).toBe("Bearer NEW");
+    expect(existsSync(lock)).toBe(true);
+    expect(readFileSync(lock, "utf8")).toBe("someone-else");
+  });
+  it("a fresh lock is not taken over, and a stale takeover claim is cleaned up", async () => {
+    const lock = join(dir, "oauth.lock");
+    writeFileSync(lock, "other");
+    store.tokens = { accessToken: "AT", refreshToken: "RT", expiresAt: now - 1 };
+    const p = new OAuthProvider({ config, store, refresh: refreshImpl, discover: async () => ({ authorize: "a", token: "https://example.com/t" }), now: () => now, lockDir: dir, sleep: async () => {}, lockWaitMs: 0 });
+    await expect(p.getAuthHeader()).rejects.toThrow(/busy/);
+    expect(readFileSync(lock, "utf8")).toBe("other");
+    expect(existsSync(join(dir, "oauth.lock.claim"))).toBe(false);
+  });
+  it("re-reads the store after taking the lock and skips the refresh if another process refreshed", async () => {
+    store.tokens = { accessToken: "AT", refreshToken: "RT", expiresAt: now - 1 };
+    const real = store.load.bind(store);
+    let n = 0;
+    store.load = async () => {
+      n++;
+      if (n === 2) store.tokens = { accessToken: "OTHER", refreshToken: "RT2", expiresAt: now + 3_600_000 };
+      return real();
+    };
+    expect(await provider().getAuthHeader()).toBe("Bearer OTHER");
+    expect(calls.length).toBe(0);
+  });
+});
+
+describe("AppPasswordProvider", () => {
+  it("builds the Basic header and never retries", async () => {
+    const p = new AppPasswordProvider({ username: "u", password: "p" });
+    expect(await p.getAuthHeader()).toBe(`Basic ${Buffer.from("u:p").toString("base64")}`);
+    expect(await p.onUnauthorized()).toBeNull();
+  });
+});

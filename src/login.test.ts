@@ -1,0 +1,213 @@
+import { describe, it, expect, afterEach } from "vitest";
+import http from "node:http";
+import net from "node:net";
+import type { AddressInfo } from "node:net";
+import type { WPConfig } from "./config.js";
+import type { HttpPost } from "./oauth.js";
+import { runLogin, runLogout, type LoginDeps } from "./login.js";
+import { MemoryTokenStore } from "./token-store.js";
+
+const SECRET = "client-secret-ABC";
+const servers: http.Server[] = [];
+afterEach(() => { for (const s of servers.splice(0)) s.close(); });
+
+async function freePort(): Promise<number> {
+  return new Promise((resolve) => {
+    const s = net.createServer().listen(0, "127.0.0.1", () => { const p = (s.address() as AddressInfo).port; s.close(() => resolve(p)); });
+  });
+}
+
+async function setup(tokenStatus = 200) {
+  const server = http.createServer((req, res) => {
+    req.resume();
+    req.on("end", () => {
+      res.writeHead(tokenStatus, { "Content-Type": "application/json" });
+      res.end(JSON.stringify(tokenStatus === 200 ? { access_token: "AT-1", token_type: "Bearer", expires_in: 3600 } : { error: "invalid_grant" }));
+    });
+  });
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+  servers.push(server);
+  const origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  const port = await freePort();
+  const config = {
+    siteUrl: origin, authMethod: "oauth", oauthClientId: "cid", oauthAuthorizeUrl: `${origin}/oauth/authorize/`,
+    oauthTokenUrl: `${origin}/oauth/token/`, oauthRevocationUrl: `${origin}/oauth/revoke/`, oauthScope: "read create", oauthRedirectPort: port, allowInsecureHttp: true, allowPrivateHosts: true, allowDestructive: false,
+  } as WPConfig;
+  const out: string[] = [];
+  let opened = 0;
+  const deps: LoginDeps = {
+    log: (l) => out.push(l),
+    // Simulates the browser finishing the WordPress login: follow state back to the loopback.
+    openBrowser: async (url) => {
+      opened++;
+      const state = new URL(url).searchParams.get("state");
+      await fetch(`http://127.0.0.1:${port}/callback?code=thecode&state=${state}`);
+    },
+    env: {},
+    noBrowser: false,
+  };
+  return { config, deps, out, opened: () => opened, port };
+}
+
+describe("runLogin", () => {
+  it("logs in with no secret, no prompt, and sends the scope", async () => {
+    const s = await setup();
+    const store = new MemoryTokenStore();
+    await runLogin({ config: s.config, store, deps: s.deps });
+    expect(store.tokens?.accessToken).toBe("AT-1");
+    expect(store.clientSecret).toBeNull();
+    const text = s.out.join("\n");
+    expect(new URL(s.out.find((l) => l.startsWith("http"))!).searchParams.get("scope")).toBe("read create");
+    expect(text).not.toContain("AT-1");
+    expect(text).toContain("Logged in to");
+  });
+  it("uses an env client secret if given, stores it, and prints no secret", async () => {
+    const s = await setup();
+    s.deps.env = { WP_OAUTH_CLIENT_SECRET: SECRET };
+    const store = new MemoryTokenStore();
+    await runLogin({ config: s.config, store, deps: s.deps });
+    expect(store.clientSecret).toBe(SECRET);
+    const text = s.out.join("\n");
+    expect(text).not.toContain(SECRET);
+    expect(text).not.toContain("AT-1");
+    expect(text).toContain("Logged in to");
+  });
+
+  it("does not open a browser with --no-browser", async () => {
+    const s = await setup();
+    s.deps.noBrowser = true;
+    const store = new MemoryTokenStore();
+    const p = runLogin({ config: s.config, store, deps: s.deps });
+    // Drive the callback ourselves from the printed URL.
+    await new Promise((r) => setTimeout(r, 100));
+    const url = s.out.find((l) => l.startsWith("http"))!;
+    await fetch(`http://127.0.0.1:${s.port}/callback?code=c&state=${new URL(url).searchParams.get("state")}`);
+    await p;
+    expect(s.opened()).toBe(0);
+    expect(store.tokens).not.toBeNull();
+  });
+
+  it("fails clearly when the port is busy", async () => {
+    const s = await setup();
+    const blocker = net.createServer().listen(s.port, "127.0.0.1");
+    await new Promise((r) => blocker.once("listening", r));
+    try {
+      await expect(runLogin({ config: s.config, store: new MemoryTokenStore(), deps: s.deps })).rejects.toThrow(/busy/);
+    } finally { blocker.close(); }
+  });
+
+  it("stores nothing when the exchange fails", async () => {
+    const s = await setup(400);
+    const store = new MemoryTokenStore();
+    await expect(runLogin({ config: s.config, store, deps: s.deps })).rejects.toThrow(/Token request failed \(status 400, invalid_grant\)/);
+    expect(store.tokens).toBeNull();
+    expect(store.clientSecret).toBeNull();
+  });
+});
+
+describe("runLogin save failure", () => {
+  it("revokes the new tokens and throws a sanitized error when saving fails", async () => {
+    const s = await setup();
+    const store = new MemoryTokenStore();
+    store.save = async () => { throw new Error("keychain locked AT-1"); };
+    const posts: URLSearchParams[] = [];
+    const urls: string[] = [];
+    const real = s.deps.http;
+    const http: HttpPost = async (cfg) => {
+      urls.push(cfg.url);
+      if (cfg.url.endsWith("/oauth/revoke/")) { posts.push(new URLSearchParams(cfg.data)); return { status: 200, data: {} }; }
+      return { status: 200, data: { access_token: "AT-1", refresh_token: "RT-1", token_type: "Bearer", expires_in: 3600 } };
+    };
+    void real;
+    s.deps.http = http;
+    const err = await runLogin({ config: s.config, store, deps: s.deps }).catch((e) => e as Error);
+    expect(err.message).toMatch(/could not be saved/);
+    expect(err.message).not.toMatch(/AT-1|RT-1|keychain/);
+    expect(posts.map((p) => p.get("token"))).toEqual(["RT-1", "AT-1"]);
+    expect(s.out.join("\n")).not.toMatch(/Logged in to/);
+  });
+  it("still throws the sanitized error when revocation fails", async () => {
+    const s = await setup();
+    const store = new MemoryTokenStore();
+    store.save = async () => { throw new Error("boom"); };
+    s.deps.http = async (cfg) => {
+      if (cfg.url.endsWith("/oauth/revoke/")) throw new Error("net AT-1");
+      return { status: 200, data: { access_token: "AT-1", token_type: "Bearer", expires_in: 3600 } };
+    };
+    const err = await runLogin({ config: s.config, store, deps: s.deps }).catch((e) => e as Error);
+    expect(err.message).toMatch(/could not be saved/);
+    expect(err.message).not.toMatch(/AT-1|boom/);
+  });
+});
+describe("runLogout", () => {
+  function fakeHttp(status = 200) {
+    const calls: { url: string; body: URLSearchParams }[] = [];
+    const http: HttpPost = async (cfg) => {
+      calls.push({ url: cfg.url, body: new URLSearchParams(cfg.data) });
+      return { status, data: {} };
+    };
+    return { http, calls };
+  }
+  const cfg = {
+    siteUrl: "https://example.com", authMethod: "oauth", oauthClientId: "https://example.com/client",
+    oauthAuthorizeUrl: "https://example.com/a", oauthTokenUrl: "https://example.com/t", oauthRevocationUrl: "https://example.com/r",
+    oauthScope: "read", oauthRedirectPort: 53682, allowInsecureHttp: false, allowPrivateHosts: true, allowDestructive: false,
+  } as WPConfig;
+  it("revokes refresh then access token, then clears, printing no tokens", async () => {
+    const store = new MemoryTokenStore();
+    store.tokens = { accessToken: "AT-SECRET", refreshToken: "RT-SECRET" };
+    const f = fakeHttp();
+    const out: string[] = [];
+    const ok = await runLogout({ config: cfg, store, deps: { log: (l) => out.push(l), http: f.http } });
+    expect(ok).toBe(true);
+    expect(f.calls.map((c) => c.body.get("token_type_hint"))).toEqual(["refresh_token", "access_token"]);
+    expect(f.calls.map((c) => c.body.get("token"))).toEqual(["RT-SECRET", "AT-SECRET"]);
+    expect(f.calls[0].url).toBe("https://example.com/r");
+    expect(store.tokens).toBeNull();
+    const text = out.join("\n");
+    expect(text).not.toContain("AT-SECRET");
+    expect(text).not.toContain("RT-SECRET");
+    expect(text).toContain("revoked at the server");
+  });
+  it("clears local tokens even when revocation fails, and returns false", async () => {
+    const store = new MemoryTokenStore();
+    store.tokens = { accessToken: "AT-SECRET", refreshToken: "RT-SECRET" };
+    const out: string[] = [];
+    const ok = await runLogout({ config: cfg, store, deps: { log: (l) => out.push(l), http: fakeHttp(500).http } });
+    expect(ok).toBe(false);
+    expect(store.tokens).toBeNull();
+    expect(out.join("\n")).toContain("removed locally only");
+    expect(out.join("\n")).not.toContain("SECRET");
+  });
+  it("clears locally and returns false when there is no revocation endpoint", async () => {
+    const store = new MemoryTokenStore();
+    store.tokens = { accessToken: "AT" };
+    const f = fakeHttp();
+    const out: string[] = [];
+    const ok = await runLogout({ config: { ...cfg, oauthRevocationUrl: undefined }, store, deps: { log: (l) => out.push(l), http: f.http, discover: async () => ({ authorize: "https://example.com/a", token: "https://example.com/t" }) } });
+    expect(ok).toBe(false);
+    expect(f.calls.length).toBe(0);
+    expect(store.tokens).toBeNull();
+    expect(out.join("\n")).toContain("no revocation endpoint");
+  });
+  it("reports local removal failure instead of claiming removed locally", async () => {
+    const store = new MemoryTokenStore();
+    store.tokens = { accessToken: "AT-SECRET", refreshToken: "RT-SECRET" };
+    store.clear = async () => { throw new Error("Could not remove the item from the macOS Keychain (exit code 36)."); };
+    const f = fakeHttp();
+    const out: string[] = [];
+    const ok = await runLogout({ config: cfg, store, deps: { log: (l) => out.push(l), http: f.http } });
+    expect(ok).toBe(false);
+    expect(f.calls.length).toBe(2);
+    const text = out.join("\n");
+    expect(text).toContain("could NOT be removed locally");
+    expect(text).not.toContain("removed locally.");
+    expect(text).not.toContain("SECRET");
+  });
+  it("does nothing harmful when not logged in", async () => {
+    const store = new MemoryTokenStore();
+    const f = fakeHttp();
+    expect(await runLogout({ config: cfg, store, deps: { log: () => {}, http: f.http } })).toBe(true);
+    expect(f.calls.length).toBe(0);
+  });
+});

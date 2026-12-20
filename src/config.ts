@@ -8,34 +8,74 @@ import { readFileSync } from "node:fs";
  */
 export interface WPConfig {
   siteUrl: string;
-  username: string;
-  password: string;
+  /** "oauth" (default) or "app-password" (legacy, explicit opt-in). */
+  authMethod: "oauth" | "app-password";
+  /** Legacy app-password credentials; only set when authMethod is "app-password". */
+  username?: string;
+  password?: string;
+  /** OAuth client id (not secret): a URL (IndieAuth client document). Required when authMethod is "oauth". */
+  oauthClientId?: string;
+  /** Optional endpoint overrides; when unset the endpoints come from discovery. */
+  oauthAuthorizeUrl?: string;
+  oauthTokenUrl?: string;
+  oauthRevocationUrl?: string;
+  oauthScope: string;
+  oauthRedirectPort: number;
   allowInsecureHttp: boolean;
   allowPrivateHosts: boolean;
   allowDestructive: boolean;
   allowedHosts?: string[];
 }
 
+const DEFAULT_SCOPE = "read create update delete media";
+
 /**
  * Zod schema for validating raw configuration input.
  * Boolean toggles accept the string "true" (case-insensitive) as truthy; everything else is false.
  */
-const configSchema = z.object({
+const configSchema = z
+  .object({
   siteUrl: z
     .string({ error: "WP_SITE_URL is required" })
     .min(1, "WP_SITE_URL must not be empty")
     .url("WP_SITE_URL must be a valid URL"),
-  username: z
-    .string({ error: "WP_USERNAME is required" })
-    .min(1, "WP_USERNAME must not be empty"),
-  password: z
-    .string({ error: "WP_APP_PASSWORD is required" })
-    .min(1, "WP_APP_PASSWORD must not be empty"),
+  authMethod: z
+    .enum(["oauth", "app-password"], { error: "WP_AUTH_METHOD must be 'oauth' or 'app-password'" })
+    .default("oauth"),
+  username: z.string().optional(),
+  password: z.string().optional(),
+  oauthClientId: z.string().optional(),
+  oauthAuthorizeUrl: z.string().url("WP_OAUTH_AUTHORIZE_URL must be a valid URL").optional(),
+  oauthTokenUrl: z.string().url("WP_OAUTH_TOKEN_URL must be a valid URL").optional(),
+  oauthRevocationUrl: z.string().url("WP_OAUTH_REVOCATION_URL must be a valid URL").optional(),
+  oauthScope: z.string().min(1, "WP_OAUTH_SCOPE must not be empty").default(DEFAULT_SCOPE),
+  oauthRedirectPort: z
+    .number({ error: "WP_OAUTH_REDIRECT_PORT must be an integer between 1024 and 65535" })
+    .int("WP_OAUTH_REDIRECT_PORT must be an integer between 1024 and 65535")
+    .min(1024, "WP_OAUTH_REDIRECT_PORT must be an integer between 1024 and 65535")
+    .max(65535, "WP_OAUTH_REDIRECT_PORT must be an integer between 1024 and 65535")
+    .default(53682),
   allowInsecureHttp: z.boolean().default(false),
   allowPrivateHosts: z.boolean().default(false),
   allowDestructive: z.boolean().default(false),
   allowedHosts: z.array(z.string()).optional(),
-});
+})
+  .superRefine((cfg, ctx) => {
+    if (cfg.authMethod === "app-password") {
+      if (!cfg.username) {
+        ctx.addIssue({ code: "custom", path: ["username"], message: "WP_USERNAME is required when WP_AUTH_METHOD=app-password" });
+      }
+      if (!cfg.password) {
+        ctx.addIssue({ code: "custom", path: ["password"], message: "WP_APP_PASSWORD is required when WP_AUTH_METHOD=app-password" });
+      }
+      return;
+    }
+    if (!cfg.oauthClientId) {
+      ctx.addIssue({ code: "custom", path: ["oauthClientId"], message: "WP_OAUTH_CLIENT_ID is required when WP_AUTH_METHOD=oauth" });
+    } else if (!z.url().safeParse(cfg.oauthClientId).success) {
+      ctx.addIssue({ code: "custom", path: ["oauthClientId"], message: "WP_OAUTH_CLIENT_ID must be a URL (the client document URL)" });
+    }
+  });
 
 /**
  * Parse a string value as a boolean toggle.
@@ -43,6 +83,11 @@ const configSchema = z.object({
  */
 function parseBool(value: string | undefined): boolean {
   return value?.toLowerCase() === "true";
+}
+
+/** Parse a port string; non-numeric input yields NaN so validation rejects it. */
+function parsePort(value: string): number {
+  return /^\d+$/.test(value.trim()) ? Number(value.trim()) : NaN;
 }
 
 /**
@@ -92,8 +137,15 @@ function loadConfigFile(filePath: string): Record<string, unknown> {
 export function loadConfig(env: Record<string, string | undefined> = process.env): WPConfig {
   // Start with environment variables
   let siteUrl: string | undefined = env.WP_SITE_URL;
+  let authMethod: string | undefined = env.WP_AUTH_METHOD || undefined;
   let username: string | undefined = env.WP_USERNAME;
   let password: string | undefined = env.WP_APP_PASSWORD;
+  let oauthClientId: string | undefined = env.WP_OAUTH_CLIENT_ID || undefined;
+  let oauthAuthorizeUrl: string | undefined = env.WP_OAUTH_AUTHORIZE_URL || undefined;
+  let oauthTokenUrl: string | undefined = env.WP_OAUTH_TOKEN_URL || undefined;
+  let oauthRevocationUrl: string | undefined = env.WP_OAUTH_REVOCATION_URL || undefined;
+  let oauthScope: string | undefined = env.WP_OAUTH_SCOPE || undefined;
+  let oauthRedirectPort: unknown = env.WP_OAUTH_REDIRECT_PORT ? parsePort(env.WP_OAUTH_REDIRECT_PORT) : undefined;
   let allowInsecureHttp = parseBool(env.WP_ALLOW_INSECURE_HTTP);
   let allowPrivateHosts = parseBool(env.WP_ALLOW_PRIVATE_HOSTS);
   let allowDestructive = parseBool(env.WP_ALLOW_DESTRUCTIVE);
@@ -105,6 +157,13 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
     const fileConfig = loadConfigFile(configFilePath);
 
     if (fileConfig.siteUrl !== undefined) siteUrl = String(fileConfig.siteUrl);
+    if (fileConfig.authMethod !== undefined) authMethod = String(fileConfig.authMethod);
+    if (fileConfig.oauthClientId !== undefined) oauthClientId = String(fileConfig.oauthClientId);
+    if (fileConfig.oauthAuthorizeUrl !== undefined) oauthAuthorizeUrl = String(fileConfig.oauthAuthorizeUrl);
+    if (fileConfig.oauthTokenUrl !== undefined) oauthTokenUrl = String(fileConfig.oauthTokenUrl);
+    if (fileConfig.oauthRevocationUrl !== undefined) oauthRevocationUrl = String(fileConfig.oauthRevocationUrl);
+    if (fileConfig.oauthScope !== undefined) oauthScope = String(fileConfig.oauthScope);
+    if (fileConfig.oauthRedirectPort !== undefined) oauthRedirectPort = parsePort(String(fileConfig.oauthRedirectPort));
     if (fileConfig.username !== undefined) username = String(fileConfig.username);
     if (fileConfig.password !== undefined) password = String(fileConfig.password);
     if (fileConfig.allowInsecureHttp !== undefined) {
@@ -131,8 +190,15 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
   // Validate the assembled configuration
   const result = configSchema.safeParse({
     siteUrl,
+    authMethod,
     username,
     password,
+    oauthClientId,
+    oauthAuthorizeUrl,
+    oauthTokenUrl,
+    oauthRevocationUrl,
+    oauthScope,
+    oauthRedirectPort,
     allowInsecureHttp,
     allowPrivateHosts,
     allowDestructive,
@@ -145,12 +211,26 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
       return `  - ${path}: ${issue.message}`;
     });
     throw new Error(
-      `Configuration validation failed:\n${issues.join("\n")}\n\nRequired environment variables: WP_SITE_URL, WP_USERNAME, WP_APP_PASSWORD`
+      `Configuration validation failed:\n${issues.join("\n")}\n\nRequired environment variables: WP_SITE_URL, WP_OAUTH_CLIENT_ID (a URL; or WP_AUTH_METHOD=app-password with WP_USERNAME and WP_APP_PASSWORD)`
     );
   }
 
   // Normalize the site URL so endpoint concatenation never yields double slashes.
-  result.data.siteUrl = result.data.siteUrl.replace(/\/+$/, "");
-
-  return result.data;
+  const siteUrl0 = result.data.siteUrl.replace(/\/+$/, "");
+  const siteOrigin = new URL(siteUrl0).origin;
+  // Endpoint overrides must share the site origin so credentials never go to another host.
+  const overrides = [
+    ["oauthAuthorizeUrl", "WP_OAUTH_AUTHORIZE_URL", result.data.oauthAuthorizeUrl],
+    ["oauthTokenUrl", "WP_OAUTH_TOKEN_URL", result.data.oauthTokenUrl],
+    ["oauthRevocationUrl", "WP_OAUTH_REVOCATION_URL", result.data.oauthRevocationUrl],
+  ] as const;
+  for (const [key, envName, value] of overrides) {
+    if (value !== undefined && new URL(value).origin !== siteOrigin) {
+      throw new Error(`Configuration validation failed:\n  - ${key}: ${envName} must have the same origin as WP_SITE_URL`);
+    }
+  }
+  return {
+    ...result.data,
+    siteUrl: siteUrl0,
+  };
 }

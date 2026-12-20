@@ -4,7 +4,7 @@
 
 A Model Context Protocol (MCP) server that lets AI assistants interact with a WordPress site through the WordPress REST API. It provides tools for managing users, posts, comments, and categories, plus a set of Jetpack/WP.com site-stats tools.
 
-> **Breaking change:** Tools no longer accept `siteUrl`, `username`, or `password` parameters. Credentials and the site URL are now supplied to the server via environment variables (see [Server configuration](#server-configuration-environment-variables)). Update your MCP client configuration accordingly.
+> **Breaking change:** Tools no longer accept `siteUrl`, `username`, or `password` parameters. The site URL is supplied via environment variables (see [Server configuration](#server-configuration-environment-variables)), and WordPress now owns the login: the default is OAuth with a browser login (see [Logging in](#logging-in)). Application passwords are a legacy opt-in (`WP_AUTH_METHOD=app-password`). Update your MCP client configuration accordingly.
 
 <a href="https://glama.ai/mcp/servers/@prathammanocha/wordpress-mcp-server">
   <img width="380" height="200" src="https://glama.ai/mcp/servers/@prathammanocha/wordpress-mcp-server/badge" alt="WordPress Server MCP server" />
@@ -12,20 +12,24 @@ A Model Context Protocol (MCP) server that lets AI assistants interact with a Wo
 
 ## Security model
 
-Credentials and the target site URL are **not** part of the tool surface. They are supplied to the server out-of-band via environment variables (or a JSON config file) and are never passed as per-call tool parameters, so they never flow through the model context. In addition, the server:
+Credentials and the target site URL are **not** part of the tool surface. The site URL comes from environment variables (or a JSON config file). Credentials are an OAuth bearer token that WordPress issues after you log in on a WordPress page. The token lives in the macOS Keychain and is never passed as a tool parameter, so it never flows through the model context. In addition, the server:
 
 - Enforces `https:` for all requests (plain `http:` is allowed only to loopback addresses, and only when explicitly enabled for local development).
 - Blocks requests to private, loopback, link-local, and unique-local IP ranges (SSRF protection), unless explicitly enabled.
 - Supports an optional host allowlist.
 - Gates destructive operations (deleting users, force-deleting posts, deleting categories) behind an explicit opt-in.
-- Does not follow redirects (`maxRedirects: 0`) so the `Authorization` header cannot leak to another host.
+- Does not follow redirects (`maxRedirects: 0`) so the `Authorization` header cannot leak to another host. The `Authorization` header is attached per request, never as a client default.
+- Sends OAuth discovery, token and revocation requests only to endpoints with the same origin as `WP_SITE_URL`, validated by the same HTTPS/SSRF policy as every other call.
+- Uses PKCE (S256) and a random `state` on every login, and a one-shot listener bound to `127.0.0.1` only.
+- Makes no network call at startup and never retries in a loop: at most one retry after a 401, then a "login required" error.
 - Returns sanitized errors (HTTP status + a short upstream message only), never URLs with query params, headers, or credentials.
 
 ## Prerequisites
 
 - Node.js v20 or higher (the build runs on v18+, but the test toolchain requires v20+)
 - A WordPress site with the REST API enabled (default in WordPress 4.7+)
-- A WordPress **Application Password** for a dedicated, least-privilege service user
+- macOS (the token store is the Keychain, via `/usr/bin/security`)
+- The **IndieAuth** plugin (5.1.0 tested) and this repo's **`accuweaver-mcp-auth`** plugin on the WordPress site
 
 ## Installation
 
@@ -45,39 +49,72 @@ Credentials and the target site URL are **not** part of the tool surface. They a
    ```
 
 ## WordPress configuration
-
-1. Ensure the WordPress REST API is enabled (default in WordPress 4.7+).
-2. Create an Application Password (WordPress 5.6+):
-   - Log in to the WordPress admin panel.
-   - Go to **Users → Profile** (or **Users → All Users → Edit** for the service user).
-   - Scroll to **Application Passwords**.
-   - Enter a name (e.g. "MCP Server") and click **Add New Application Password**.
-   - Copy the generated password — it is shown only once.
-
-For least privilege, provision a dedicated service user with the lowest role that covers the tools you actually use. Content-only workflows work at the **Editor** level; the `create-user` / `update-user` / `delete-user` tools and the stats tools require admin-level capabilities. WordPress enforces these capability limits server-side regardless of what the model is prompted to do.
-
+1. Install and activate the **IndieAuth** plugin (slug `indieauth`, 5.1.0 tested). It is open source and acts as the OAuth 2.0 server with PKCE, refresh tokens and token revocation. No client registration or secret is needed: IndieAuth clients are public and identified by a URL.
+2. Install and activate **`accuweaver-mcp-auth`** from this repo: zip `wordpress-plugin/accuweaver-mcp-auth` and upload it under **Plugins → Add New → Upload Plugin**. It requires IndieAuth and does nothing but show an admin notice if IndieAuth is inactive. It:
+   - serves the client document at `https://example.com/wp-json/accuweaver-mcp/v1/client`, listing the redirect URI `http://127.0.0.1:53682/callback`;
+   - grants the few extra capabilities the MCP tools need (category management, and user management only when the opt-in `users` scope is requested; no page or comment-moderation caps) to tokens issued to the MCP client. The logged-in user's role still bounds them;
+   - sets the default token lifetime to 4 hours;
+   - revokes the user's MCP tokens when they log out of WordPress.
+3. Set `WP_OAUTH_CLIENT_ID` to the client document URL from step 2 (it must be a URL, and IndieAuth must be able to fetch it from the WordPress server).
+Authorization is the WordPress user's own: the logged-in user's role limits what the token can do. Log in as a user with the lowest role that covers the tools you use. Content-only workflows work at the **Editor** level; user-management and stats tools need admin-level capabilities. WordPress enforces these limits server-side.
+### Token lifetime
+The default is **4 hours** (14400 s). IndieAuth's own default is 14 days. A refresh token lives for the access lifetime plus 5 minutes and is replaced on each refresh, so the lifetime is also the idle timeout: after a gap longer than that you must log in again in the browser. Change it in **Settings → IndieAuth**, or with `wp option update indieauth_expires_in <seconds>`. Values are clamped to 300 s to 14 days, and 0 (which would disable refresh tokens) is not allowed.
+### Default scope and user-management capabilities
+The default `WP_OAUTH_SCOPE` (`read create update delete media`) does **not** grant `create_users`, `edit_users`, `promote_users` or `delete_users`. A prompt-injected model could otherwise create or promote administrators from an admin login. The `create-user`, `update-user` and `delete-user` tools therefore fail with a WordPress permission error by default. To use them, add the opt-in `users` scope (for example `WP_OAUTH_SCOPE="read create update delete media users"`) and log in again. The logged-in user's role still bounds the caps, and `WP_ALLOW_DESTRUCTIVE` still gates delete-user. Reinstall the plugin on each site after updating it.
+### Logout revocation scope
+When a user logs out of WordPress, the plugin deletes that user's IndieAuth access tokens, refresh tokens and unused authorization codes issued to the MCP client, whichever host name it was issued under (the client document echoes the request host when it is on the allowlist, so matching ignores the host). Tokens of other IndieAuth clients (Micropub apps, for example) are not touched. The client document is served with `Cache-Control: no-store` and uses the request host only if it is the home or site URL host or a host listed in the `accuweaver_mcp_client_ids` option (needed when IndieAuth fetches it by a container host name such as `wordpress` or `wp-web-pod:8090`); any other host gets the canonical URL. To cover more than one MCP client ID, set the option `accuweaver_mcp_client_ids` (comma-separated URLs) or use the `accuweaver_mcp_client_ids` filter.
+### Another OAuth/OIDC server
+Nothing is specific to IndieAuth except endpoint discovery. Set `WP_OAUTH_AUTHORIZE_URL` and `WP_OAUTH_TOKEN_URL` (and `WP_OAUTH_REVOCATION_URL` for logout) to use another standard authorization-code + PKCE server on the same origin as `WP_SITE_URL`, such as `oauth2-provider` or an OIDC plugin. Set `WP_OAUTH_CLIENT_SECRET` for the first `login` if that server needs a client secret; it is then stored in the Keychain.
 ## Server configuration (environment variables)
-
 Configuration is read from environment variables. A JSON file referenced by `WP_MCP_CONFIG` may override individual values.
 
 | Variable                 | Required | Default | Description                                                                                 |
 | ------------------------ | -------- | ------- | ------------------------------------------------------------------------------------------- |
 | `WP_SITE_URL`            | yes      | —       | Base URL of the WordPress site. Must be `https:` unless an insecure-http override is set.    |
-| `WP_USERNAME`            | yes      | —       | Service-user login.                                                                          |
-| `WP_APP_PASSWORD`        | yes      | —       | Application Password for the service user.                                                   |
+| `WP_AUTH_METHOD`         | no       | `oauth` | `oauth` or `app-password` (legacy, explicit opt-in; never auto-detected).                    |
+| `WP_OAUTH_CLIENT_ID`     | yes (oauth) | —    | Client ID: the URL of the client document (`<site>/wp-json/accuweaver-mcp/v1/client`).      |
+| `WP_OAUTH_REDIRECT_PORT` | no       | `53682` | Fixed loopback port; must match the redirect URI in the client document. Integer 1024-65535. |
+| `WP_OAUTH_SCOPE`         | no       | `read create update delete media` | Scope requested at login.                                          |
+| `WP_OAUTH_AUTHORIZE_URL` | no       | discovered | Authorize endpoint override. Same origin as `WP_SITE_URL`.                                |
+| `WP_OAUTH_TOKEN_URL`     | no       | discovered | Token endpoint override. Same origin as `WP_SITE_URL`.                                    |
+| `WP_OAUTH_REVOCATION_URL`| no       | discovered | Revocation endpoint override (used by `logout`). Same origin as `WP_SITE_URL`.            |
+| `WP_OAUTH_CLIENT_SECRET` | no       | —       | Only for servers that need a client secret. Read only by `login`, then stored in the Keychain. Not needed for IndieAuth. |
+| `WP_USERNAME`            | legacy only | —    | Required only with `WP_AUTH_METHOD=app-password`.                                            |
+| `WP_APP_PASSWORD`        | legacy only | —    | Required only with `WP_AUTH_METHOD=app-password`. Ignored under `oauth`.                     |
 | `WP_ALLOW_INSECURE_HTTP` | no       | `false` | Allow `http:` to loopback hosts only (local development). Non-loopback `http:` is rejected.  |
 | `WP_ALLOW_PRIVATE_HOSTS` | no       | `false` | Allow private / loopback / link-local / unique-local IP targets (SSRF protection off).       |
-| `WP_ALLOW_DESTRUCTIVE`   | no       | `false` | Allow destructive tools: `delete-user`, `delete-post` (force), `delete-category`.            |
+| `WP_ALLOW_DESTRUCTIVE`   | no       | `false` | Allow destructive tools: `delete-user`, `delete-post` (force), `delete-category`. Independent of the auth method. |
 | `WP_ALLOWED_HOSTS`       | no       | —       | Comma-separated host allowlist. When set, only these hosts may be targeted.                  |
-| `WP_MCP_CONFIG`          | no       | —       | Path to a JSON config file whose values override the environment.                            |
+| `WP_MCP_CONFIG`          | no       | —       | Path to a JSON config file whose values override the environment (`authMethod`, `oauthClientId`, `oauthAuthorizeUrl`, `oauthTokenUrl`, `oauthRevocationUrl`, `oauthScope`, `oauthRedirectPort` also work there). |
 
 Boolean toggles are truthy only for the string `true` (case-insensitive); any other value is treated as `false`. The server fails fast on startup (exit 1) if a required variable is missing or invalid; error messages name the missing keys but never their values.
 
 > **Note:** Connecting to a loopback `http:` WordPress instance for local development requires **both** `WP_ALLOW_INSECURE_HTTP=true` and `WP_ALLOW_PRIVATE_HOSTS=true`, since a loopback address is also a private range.
 
+## Logging in
+The MCP server never opens a browser. Stdout is the MCP channel, and the MCP host starts several server processes at once, so login is a separate command you run in a terminal:
+```bash
+WP_SITE_URL=https://example.com \
+WP_OAUTH_CLIENT_ID=https://example.com/wp-json/accuweaver-mcp/v1/client \
+  node path/to/wordpress-mcp-server/build/index.js login
+```
+The command discovers the authorization server (see below), prints the WordPress authorize URL to stderr and opens it in your browser (use `--no-browser` to skip opening). You log in on the WordPress page and approve the request, and WordPress redirects to `http://127.0.0.1:<port>/callback`, which the command listens on once. The command then exchanges the code (PKCE S256, no client secret), stores the tokens in the Keychain, and exits 0.
+Endpoint discovery runs only at `login`, `logout` and refresh, never at startup. Order: explicit `WP_OAUTH_*_URL` overrides, then the `Link: rel="indieauth-metadata"` header of the site home page, then `/.well-known/oauth-authorization-server/wp-json/indieauth/1.0`, then `/.well-known/oauth-authorization-server`, then `/.well-known/openid-configuration`. Redirects are never followed. The metadata must advertise `S256` and every endpoint must be on the `WP_SITE_URL` origin, or the login is refused.
+If the port is busy the command exits with "another login may be in progress or the port is in use". There is no random-port fallback, because the client document lists one redirect URI.
+When a tool call finds no usable token it returns "Not logged in to WordPress, or the login expired. Run: node ... login". Nothing else happens: no browser, no retry loop, no startup probe. After you log in again, tool calls work without restarting the server. An expired access token or a 401 triggers at most one refresh using the stored refresh token. If the server rejects the refresh token (400/401 `invalid_grant`, for example because it was revoked), the same "login required" message appears and later calls make no network request until a new token is stored. Temporary failures (timeout, DNS, 5xx, discovery) return a normal "try again" error and do not latch. If a rotated token cannot be saved to the Keychain, it is kept in memory for the running server and a warning is printed to stderr. Refresh runs under a cross-process lock that contains a unique owner token; a process waits up to 90 s for the lock (longer than the longest legitimate hold, about 60 s), and locks older than 2 minutes are removed through a claim file, so after a crash refreshes can fail for up to 2 minutes. If an access token is rejected and the refresh fails temporarily, the next call tries the refresh again instead of asking you to log in. Each Keychain call times out after 10 s with a message to unlock the Keychain. A wrong or missing `state` on the login callback gets a 400 and the login keeps waiting until it times out. WordPress REST requests time out after 30 s and responses over 20 MB are rejected.
+### Logging out
+```bash
+node path/to/wordpress-mcp-server/build/index.js logout
+```
+`logout` revokes the refresh token and then the access token at the server's revocation endpoint (RFC 7009), then always removes the Keychain entry. If the server has no revocation endpoint or the call fails, it says the tokens were removed locally only and exits 1. It never prints tokens. Logging out of WordPress in the browser also revokes the MCP tokens (see [Logout revocation scope](#logout-revocation-scope)).
+### Token storage
+Tokens are stored in the macOS Keychain under service `wordpress-mcp-oauth`, account = the site origin (`https://example.com`). A client secret, if one is used, is stored under the account `https://example.com#client-secret`. Writes go through `security -i` on stdin, so secrets never appear in process arguments. `logout` removes the token entry. Logging in again overwrites the stored token without revoking the earlier one; run `logout` first if you want that.
+### Open points (your decision)
+- **Legacy app-password provider.** It is kept as an explicit opt-in (`WP_AUTH_METHOD=app-password`). Remove it if you never want it; the OAuth path does not depend on it.
+- **Login inside a tool call.** Not done. A tool call returns "login required" instead of opening a browser.
+- **Not yet tested here:** HTTPS sites and Wordfence on a live site (see the end-to-end results file for what was run).
 ## MCP configuration
-
-Add the server to your MCP settings, supplying credentials via `env`:
+Add the server to your MCP settings. No credential goes in `env`; log in once with the `login` command above (and use `logout` when done):
 
 ```json
 {
@@ -87,8 +124,7 @@ Add the server to your MCP settings, supplying credentials via `env`:
       "args": ["path/to/wordpress-mcp-server/build/index.js"],
       "env": {
         "WP_SITE_URL": "https://example.com",
-        "WP_USERNAME": "your-service-user",
-        "WP_APP_PASSWORD": "xxxx xxxx xxxx xxxx xxxx xxxx"
+        "WP_OAUTH_CLIENT_ID": "https://example.com/wp-json/accuweaver-mcp/v1/client"
       }
     }
   }
@@ -153,10 +189,10 @@ These tools require a Jetpack-connected site and elevated privileges.
 ## Security considerations
 
 - Use HTTPS for your WordPress site (enforced by default).
-- Use an Application Password for a dedicated, least-privilege service user — never your main WordPress password.
+- Log in as a dedicated, least-privilege WordPress user. Never put a password, token, or client secret in the MCP configuration.
 - Keep `WP_ALLOW_DESTRUCTIVE`, `WP_ALLOW_INSECURE_HTTP`, and `WP_ALLOW_PRIVATE_HOSTS` off unless you specifically need them.
 - Use `WP_ALLOWED_HOSTS` to pin the server to known hosts.
-- Rotate Application Passwords periodically and revoke unused ones.
+- Keep the token lifetime short (default 4 hours) and run `logout` when you stop working. If you use the legacy app-password method, rotate Application Passwords periodically.
 
 ## Development
 
@@ -166,7 +202,7 @@ npm test        # run the vitest unit tests
 npm run dev     # watch mode (recompile on change)
 ```
 
-Unit tests cover the security-critical units: target validation / SSRF guard (`validateTarget`) and configuration loading (`loadConfig`).
+Unit tests cover target validation / SSRF guard (`validateTarget`), configuration loading (`loadConfig`), the Keychain store, the OAuth helpers (PKCE, token requests, loopback listener), the auth providers, the request client, and the `login` and `logout` commands and endpoint discovery.
 
 ## License
 

@@ -1,0 +1,148 @@
+import { execFile } from "node:child_process";
+import type { WPConfig } from "./config.js";
+import type { TokenStore } from "./token-store.js";
+import {
+  buildAuthorizeUrl, exchangeCode, generatePkce, generateState, revokeToken, runLoopbackLogin,
+  type HttpPost,
+} from "./oauth.js";
+import { discoverEndpoints, type Endpoints } from "./discovery.js";
+import { validateTarget } from "./security.js";
+
+export interface LoginDeps {
+  /** Writes a line to stderr (stdout is the MCP channel). */
+  log: (line: string) => void;
+  openBrowser: (url: string) => Promise<void>;
+  env: Record<string, string | undefined>;
+  noBrowser: boolean;
+  http?: HttpPost;
+  /** Endpoint resolution; defaults to overrides then discovery. */
+  discover?: (config: WPConfig) => Promise<Endpoints>;
+  timeoutMs?: number;
+}
+
+export async function runLogin({ config, store, deps }: { config: WPConfig; store: TokenStore; deps: LoginDeps }): Promise<void> {
+  if (config.authMethod !== "oauth") {
+    throw new Error("Login applies to WP_AUTH_METHOD=oauth only.");
+  }
+  const endpoints = await (deps.discover ?? ((c) => discoverEndpoints(c)))(config);
+  await validateTarget(endpoints.authorize, config);
+  await validateTarget(endpoints.token, config);
+  // The client secret is optional (IndieAuth is a public client); use one only if stored or in the env.
+  const storedSecret = await store.loadClientSecret();
+  const envSecret = deps.env.WP_OAUTH_CLIENT_SECRET || undefined;
+  const clientSecret = storedSecret ?? envSecret ?? null;
+  const secretIsNew = !storedSecret && !!envSecret;
+
+  const { verifier, challenge } = generatePkce();
+  const state = generateState();
+  const authorizeUrl = buildAuthorizeUrl(config, endpoints.authorize, state, challenge);
+
+  const code = await runLoopbackLogin({
+    port: config.oauthRedirectPort,
+    state,
+    timeoutMs: deps.timeoutMs,
+    onListening: async () => {
+      deps.log("Open this URL to log in to WordPress:");
+      deps.log(authorizeUrl);
+      if (!deps.noBrowser) {
+        try {
+          await deps.openBrowser(authorizeUrl);
+        } catch {
+          deps.log("Could not open a browser automatically; open the URL above manually.");
+        }
+      }
+    },
+  });
+
+  const tokens = await exchangeCode({ config, tokenUrl: endpoints.token, clientSecret, http: deps.http }, code, verifier);
+  // Save only after a successful exchange; a failed login stores nothing.
+  try {
+    if (secretIsNew && clientSecret) await store.saveClientSecret(clientSecret);
+    await store.save(tokens);
+  } catch {
+    // The tokens are valid server-side but would be lost; revoke them once, best effort.
+    await revokeIssued(config, endpoints, clientSecret, tokens, deps.http);
+    throw new Error("Logged in, but the tokens could not be saved to the secure store; they were revoked. Try logging in again.");
+  }
+  deps.log(`Logged in to ${config.siteUrl}`);
+}
+
+async function revokeIssued(
+  config: WPConfig,
+  endpoints: Endpoints,
+  clientSecret: string | null,
+  tokens: { accessToken: string; refreshToken?: string },
+  http: HttpPost | undefined
+): Promise<void> {
+  if (!endpoints.revocation) return;
+  try {
+    await validateTarget(endpoints.revocation, config);
+    const rdeps = { config, revocationUrl: endpoints.revocation, clientSecret, http };
+    if (tokens.refreshToken) await revokeToken(rdeps, tokens.refreshToken, "refresh_token").catch(() => undefined);
+    await revokeToken(rdeps, tokens.accessToken, "access_token").catch(() => undefined);
+  } catch {
+    // Best effort only.
+  }
+}
+export const systemOpenBrowser = (url: string): Promise<void> =>
+  new Promise((resolve, reject) => {
+    execFile("open", [url], (err) => (err ? reject(new Error("open failed")) : resolve()));
+  });
+
+export interface LogoutDeps {
+  log: (line: string) => void;
+  http?: HttpPost;
+  discover?: (config: WPConfig) => Promise<Endpoints>;
+}
+
+/**
+ * Revokes the stored refresh token then access token at the server, then always clears
+ * the local entry. Returns true only when the server revoked everything it was given.
+ * Never logs tokens.
+ */
+export async function runLogout({ config, store, deps }: { config: WPConfig; store: TokenStore; deps: LogoutDeps }): Promise<boolean> {
+  if (config.authMethod !== "oauth") {
+    throw new Error("Logout applies to WP_AUTH_METHOD=oauth only.");
+  }
+  const tokens = await store.load();
+  if (!tokens) {
+    deps.log(`No stored login for ${config.siteUrl}; nothing to revoke.`);
+    await store.clear();
+    return true;
+  }
+  let revoked = false;
+  let reason = "";
+  try {
+    const endpoints = await (deps.discover ?? ((c) => discoverEndpoints(c)))(config);
+    if (!endpoints.revocation) {
+      reason = "the server has no revocation endpoint";
+    } else {
+      const clientSecret = await store.loadClientSecret();
+      const rdeps = { config, revocationUrl: endpoints.revocation, clientSecret, http: deps.http };
+      let failed = false;
+      if (tokens.refreshToken) {
+        await revokeToken(rdeps, tokens.refreshToken, "refresh_token").catch(() => { failed = true; });
+      }
+      await revokeToken(rdeps, tokens.accessToken, "access_token").catch(() => { failed = true; });
+      revoked = !failed;
+      if (failed) reason = "the server did not accept the revocation request";
+    }
+  } catch {
+    reason = "the revocation endpoint could not be reached";
+  }
+  let cleared = true;
+  await store.clear().catch(() => { cleared = false; });
+  if (!cleared) {
+    deps.log(
+      `Logout of ${config.siteUrl} incomplete: the stored tokens could NOT be removed locally from the macOS Keychain` +
+        (revoked ? " (they were revoked at the server)." : `, and they were not revoked at the server (${reason}).`)
+    );
+    return false;
+  }
+  deps.log(
+    revoked
+      ? `Logged out of ${config.siteUrl}: tokens revoked at the server and removed locally.`
+      : `Logged out of ${config.siteUrl}: tokens were removed locally only, because ${reason}.`
+  );
+  return revoked;
+}
