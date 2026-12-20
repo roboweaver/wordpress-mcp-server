@@ -166,12 +166,23 @@ describe("loopback listener", () => {
     } });
     await expect(p).resolves.toBe(CODE);
   });
-  it("rejects a wrong state", async () => {
+  it("answers 400 to a wrong or missing state and keeps waiting for the real callback", async () => {
     const port = await freePort();
+    const statuses: number[] = [];
     const p = runLoopbackLogin({ port, state: "good", onListening: async () => {
+      statuses.push((await fetch(`http://127.0.0.1:${port}/callback?code=${CODE}&state=bad`)).status);
+      statuses.push((await fetch(`http://127.0.0.1:${port}/callback?code=${CODE}`)).status);
+      await fetch(`http://127.0.0.1:${port}/callback?code=${CODE}&state=good`).catch(() => undefined);
+    } });
+    await expect(p).resolves.toBe(CODE);
+    expect(statuses).toEqual([400, 400]);
+  });
+  it("times out when only wrong-state callbacks arrive", async () => {
+    const port = await freePort();
+    const p = runLoopbackLogin({ port, state: "good", timeoutMs: 300, onListening: async () => {
       await fetch(`http://127.0.0.1:${port}/callback?code=${CODE}&state=bad`);
     } });
-    await expect(p).rejects.toThrow(/state/);
+    await expect(p).rejects.toThrow(/timed out/);
   });
   it("rejects an error parameter without echoing it", async () => {
     const port = await freePort();

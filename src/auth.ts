@@ -1,9 +1,10 @@
+import { randomBytes } from "node:crypto";
 import { promises as fs } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import type { WPConfig } from "./config.js";
 import type { StoredTokens, TokenStore } from "./token-store.js";
-import { refreshTokens as defaultRefresh, type TokenResult } from "./oauth.js";
+import { refreshTokens as defaultRefresh, EndpointError, type TokenResult } from "./oauth.js";
 import { discoverEndpoints, type Endpoints } from "./discovery.js";
 
 export interface AuthProvider {
@@ -53,7 +54,20 @@ export interface OAuthProviderDeps {
 }
 
 const EXPIRY_SKEW_MS = 60_000;
-const LOCK_STALE_MS = 60_000;
+// The lock is held for at most one token POST (30 s timeout); discovery runs before the lock is taken.
+// The stale threshold is several times that.
+const LOCK_STALE_MS = 180_000;
+const RETRYABLE_REFRESH_MESSAGE = "Could not refresh the WordPress login (temporary failure). Try again shortly.";
+const PERSIST_WARNING =
+  "Warning: could not save the refreshed WordPress login tokens to the Keychain. They are kept in memory for this process only; run the login command again if this persists.";
+/** The token endpoint said the refresh token itself is no good. Anything else is transient. */
+function isRefreshTokenRejected(e: unknown): boolean {
+  return (
+    e instanceof EndpointError &&
+    (e.status === 400 || e.status === 401) &&
+    (e.code === "invalid_grant" || e.code === "invalid_token" || e.code === "unauthorized_client")
+  );
+}
 
 export class OAuthProvider implements AuthProvider {
   private readonly config: WPConfig;
@@ -68,6 +82,8 @@ export class OAuthProvider implements AuthProvider {
   private inflight: Promise<string> | null = null;
   private rejectedAccessToken: string | null = null;
   private failedRefreshToken: string | null = null;
+  /** Rotated tokens that could not be saved. Used until the store has something newer. */
+  private unsaved: { tokens: StoredTokens; replacedRefresh?: string; replacedAccess: string } | null = null;
 
   constructor(deps: OAuthProviderDeps) {
     this.config = deps.config;
@@ -85,8 +101,20 @@ export class OAuthProvider implements AuthProvider {
     return t.expiresAt === undefined || t.expiresAt - EXPIRY_SKEW_MS > this.now();
   }
 
+  private async loadTokens(): Promise<StoredTokens | null> {
+    const stored = await this.store.load();
+    const u = this.unsaved;
+    if (!u) return stored;
+    const stillOld =
+      !stored ||
+      (u.replacedRefresh !== undefined && stored.refreshToken === u.replacedRefresh) ||
+      stored.accessToken === u.replacedAccess;
+    if (stillOld) return u.tokens;
+    this.unsaved = null; // a new login or another process stored newer tokens
+    return stored;
+  }
   async getAuthHeader(): Promise<string> {
-    const tokens = await this.store.load();
+    const tokens = await this.loadTokens();
     if (!tokens) throw new LoginRequiredError();
     if (tokens.accessToken === this.rejectedAccessToken) throw new LoginRequiredError();
     if (this.isFresh(tokens)) return `Bearer ${tokens.accessToken}`;
@@ -96,7 +124,7 @@ export class OAuthProvider implements AuthProvider {
   async onUnauthorized(rejectedHeader: string): Promise<string | null> {
     const rejected = rejectedHeader.replace(/^Bearer /, "");
     this.rejectedAccessToken = rejected;
-    const tokens = await this.store.load();
+    const tokens = await this.loadTokens();
     if (!tokens) throw new LoginRequiredError();
     // A different, usable token appeared (new login or another process refreshed).
     if (tokens.accessToken !== rejected && this.isFresh(tokens)) return `Bearer ${tokens.accessToken}`;
@@ -116,10 +144,17 @@ export class OAuthProvider implements AuthProvider {
     if (!current.refreshToken || current.refreshToken === this.failedRefreshToken) {
       throw new LoginRequiredError();
     }
+    // Discovery is cached and can take several requests, so do it before holding the lock.
+    let tokenUrl: string;
+    try {
+      tokenUrl = (await this.discover(this.config)).token;
+    } catch {
+      throw new Error(RETRYABLE_REFRESH_MESSAGE);
+    }
     const release = await this.acquireLock();
     try {
       // Another process may have refreshed while we waited for the lock.
-      const latest = await this.store.load();
+      const latest = await this.loadTokens();
       if (!latest) throw new LoginRequiredError();
       if (latest.accessToken !== current.accessToken && latest.accessToken !== this.rejectedAccessToken && this.isFresh(latest)) {
         return `Bearer ${latest.accessToken}`;
@@ -129,33 +164,46 @@ export class OAuthProvider implements AuthProvider {
       const clientSecret = await this.store.loadClientSecret();
       let result: TokenResult;
       try {
-        const endpoints = await this.discover(this.config);
-        result = await this.refresh({ config: this.config, tokenUrl: endpoints.token, clientSecret }, refreshToken);
-      } catch {
-        this.failedRefreshToken = refreshToken;
-        throw new LoginRequiredError();
+        result = await this.refresh({ config: this.config, tokenUrl, clientSecret }, refreshToken);
+      } catch (e) {
+        // Latch login-required only when the server rejected the refresh token; timeouts, DNS and 5xx stay retryable.
+        if (isRefreshTokenRejected(e)) {
+          this.failedRefreshToken = refreshToken;
+          throw new LoginRequiredError();
+        }
+        throw new Error(RETRYABLE_REFRESH_MESSAGE);
       }
-      await this.store.save({
+      const next: StoredTokens = {
         accessToken: result.accessToken,
         refreshToken: result.refreshToken ?? refreshToken,
         expiresAt: result.expiresAt,
-      });
+      };
+      try {
+        await this.store.save(next);
+        this.unsaved = null;
+      } catch {
+        // The old refresh token is already rotated away, so keep the new ones for this process.
+        this.unsaved = { tokens: next, replacedRefresh: refreshToken, replacedAccess: latest.accessToken };
+        console.error(PERSIST_WARNING);
+      }
       this.rejectedAccessToken = null;
       return `Bearer ${result.accessToken}`;
     } finally {
       await release();
     }
   }
-
   private async acquireLock(): Promise<() => Promise<void>> {
     await fs.mkdir(this.lockDir, { recursive: true, mode: 0o700 });
     const deadline = Date.now() + this.lockWaitMs;
+    const claimPath = `${this.lockPath}.claim`;
     for (;;) {
+      const owner = randomBytes(16).toString("hex");
       try {
-        const fh = await fs.open(this.lockPath, "wx", 0o600);
-        await fh.close();
+        await fs.writeFile(this.lockPath, owner, { flag: "wx", mode: 0o600 });
         return async () => {
-          await fs.unlink(this.lockPath).catch(() => undefined);
+          // Release only a lock that still carries our owner token.
+          const held = await fs.readFile(this.lockPath, "utf8").catch(() => null);
+          if (held === owner) await fs.unlink(this.lockPath).catch(() => undefined);
         };
       } catch (e) {
         if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw new Error("Could not take the token refresh lock.");
@@ -163,7 +211,7 @@ export class OAuthProvider implements AuthProvider {
       try {
         const st = await fs.stat(this.lockPath);
         if (Date.now() - st.mtimeMs > LOCK_STALE_MS) {
-          await fs.unlink(this.lockPath).catch(() => undefined);
+          await this.takeOverStale(claimPath, st.ino);
           continue;
         }
       } catch {
@@ -171,6 +219,29 @@ export class OAuthProvider implements AuthProvider {
       }
       if (Date.now() > deadline) throw new Error("Token refresh is busy in another process; try again shortly.");
       await this.sleep(100);
+    }
+  }
+  /** Removes a stale lock. A claim file serializes takeovers so two processes cannot both delete and then both own it. */
+  private async takeOverStale(claimPath: string, ino: number): Promise<void> {
+    try {
+      await fs.writeFile(claimPath, "", { flag: "wx", mode: 0o600 });
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code === "EEXIST") {
+        // Another process is taking over; clear its claim only if that process died.
+        const c = await fs.stat(claimPath).catch(() => null);
+        if (c && Date.now() - c.mtimeMs > LOCK_STALE_MS) await fs.unlink(claimPath).catch(() => undefined);
+        await this.sleep(100);
+      }
+      return;
+    }
+    try {
+      const st = await fs.stat(this.lockPath).catch(() => null);
+      // Delete only the same, still-stale lock we saw; a fresh lock from another process stays.
+      if (st && st.ino === ino && Date.now() - st.mtimeMs > LOCK_STALE_MS) {
+        await fs.unlink(this.lockPath).catch(() => undefined);
+      }
+    } finally {
+      await fs.unlink(claimPath).catch(() => undefined);
     }
   }
 }

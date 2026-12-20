@@ -15,6 +15,13 @@ export interface TokenResult {
   expiresAt?: number;
 }
 
+/** A token/revocation endpoint answered with an HTTP error. Carries only the status and a safe error code. */
+export class EndpointError extends Error {
+  constructor(message: string, readonly status: number, readonly code?: string) {
+    super(message);
+    this.name = "EndpointError";
+  }
+}
 /** Minimal axios-like client used for token requests. */
 export type HttpPost = (config: {
   method: "POST";
@@ -117,12 +124,12 @@ async function postForm(
     if (axios.isAxiosError(error) && error.response) {
       const raw = (error.response.data as any)?.error;
       const code = typeof raw === "string" && /^[a-z_]{1,40}$/.test(raw) ? raw : undefined;
-      throw new Error(`${what} failed (status ${error.response.status}${code ? `, ${code}` : ""})`);
+      throw new EndpointError(`${what} failed (status ${error.response.status}${code ? `, ${code}` : ""})`, error.response.status, code);
     }
     throw new Error(`${what} failed: no response received from the WordPress site.`);
   }
   if (res.status < 200 || res.status >= 300) {
-    throw new Error(`${what} failed (status ${res.status})`);
+    throw new EndpointError(`${what} failed (status ${res.status})`, res.status);
   }
   return res;
 }
@@ -190,8 +197,8 @@ export function runLoopbackLogin(opts: LoopbackOptions): Promise<string> {
       const error = u.searchParams.get("error");
       const code = u.searchParams.get("code");
       if (!safeEqual(state, opts.state)) {
+        // Ignore stray or forged requests; keep waiting for the real callback until the timeout.
         res.writeHead(400, { "Content-Type": "text/plain" }).end("Invalid state.");
-        finish(new Error("Login callback state did not match; the login was aborted."));
         return;
       }
       res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" }).end(PAGE);
