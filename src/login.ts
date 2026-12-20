@@ -56,11 +56,34 @@ export async function runLogin({ config, store, deps }: { config: WPConfig; stor
 
   const tokens = await exchangeCode({ config, tokenUrl: endpoints.token, clientSecret, http: deps.http }, code, verifier);
   // Save only after a successful exchange; a failed login stores nothing.
-  if (secretIsNew && clientSecret) await store.saveClientSecret(clientSecret);
-  await store.save(tokens);
+  try {
+    if (secretIsNew && clientSecret) await store.saveClientSecret(clientSecret);
+    await store.save(tokens);
+  } catch {
+    // The tokens are valid server-side but would be lost; revoke them once, best effort.
+    await revokeIssued(config, endpoints, clientSecret, tokens, deps.http);
+    throw new Error("Logged in, but the tokens could not be saved to the secure store; they were revoked. Try logging in again.");
+  }
   deps.log(`Logged in to ${config.siteUrl}`);
 }
 
+async function revokeIssued(
+  config: WPConfig,
+  endpoints: Endpoints,
+  clientSecret: string | null,
+  tokens: { accessToken: string; refreshToken?: string },
+  http: HttpPost | undefined
+): Promise<void> {
+  if (!endpoints.revocation) return;
+  try {
+    await validateTarget(endpoints.revocation, config);
+    const rdeps = { config, revocationUrl: endpoints.revocation, clientSecret, http };
+    if (tokens.refreshToken) await revokeToken(rdeps, tokens.refreshToken, "refresh_token").catch(() => undefined);
+    await revokeToken(rdeps, tokens.accessToken, "access_token").catch(() => undefined);
+  } catch {
+    // Best effort only.
+  }
+}
 export const systemOpenBrowser = (url: string): Promise<void> =>
   new Promise((resolve, reject) => {
     execFile("open", [url], (err) => (err ? reject(new Error("open failed")) : resolve()));

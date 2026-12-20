@@ -105,6 +105,40 @@ describe("runLogin", () => {
   });
 });
 
+describe("runLogin save failure", () => {
+  it("revokes the new tokens and throws a sanitized error when saving fails", async () => {
+    const s = await setup();
+    const store = new MemoryTokenStore();
+    store.save = async () => { throw new Error("keychain locked AT-1"); };
+    const posts: URLSearchParams[] = [];
+    const urls: string[] = [];
+    const real = s.deps.http;
+    const http: HttpPost = async (cfg) => {
+      urls.push(cfg.url);
+      if (cfg.url.endsWith("/oauth/revoke/")) { posts.push(new URLSearchParams(cfg.data)); return { status: 200, data: {} }; }
+      return { status: 200, data: { access_token: "AT-1", refresh_token: "RT-1", token_type: "Bearer", expires_in: 3600 } };
+    };
+    void real;
+    s.deps.http = http;
+    const err = await runLogin({ config: s.config, store, deps: s.deps }).catch((e) => e as Error);
+    expect(err.message).toMatch(/could not be saved/);
+    expect(err.message).not.toMatch(/AT-1|RT-1|keychain/);
+    expect(posts.map((p) => p.get("token"))).toEqual(["RT-1", "AT-1"]);
+    expect(s.out.join("\n")).not.toMatch(/Logged in to/);
+  });
+  it("still throws the sanitized error when revocation fails", async () => {
+    const s = await setup();
+    const store = new MemoryTokenStore();
+    store.save = async () => { throw new Error("boom"); };
+    s.deps.http = async (cfg) => {
+      if (cfg.url.endsWith("/oauth/revoke/")) throw new Error("net AT-1");
+      return { status: 200, data: { access_token: "AT-1", token_type: "Bearer", expires_in: 3600 } };
+    };
+    const err = await runLogin({ config: s.config, store, deps: s.deps }).catch((e) => e as Error);
+    expect(err.message).toMatch(/could not be saved/);
+    expect(err.message).not.toMatch(/AT-1|boom/);
+  });
+});
 describe("runLogout", () => {
   function fakeHttp(status = 200) {
     const calls: { url: string; body: URLSearchParams }[] = [];
