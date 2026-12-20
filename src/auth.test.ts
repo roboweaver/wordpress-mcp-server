@@ -2,6 +2,7 @@ import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { mkdtempSync, rmSync, writeFileSync, utimesSync, existsSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { promises as fsp } from "node:fs";
 import type { WPConfig } from "./config.js";
 import { EndpointError } from "./oauth.js";
 import { AppPasswordProvider, LoginRequiredError, OAuthProvider, type RefreshFn } from "./auth.js";
@@ -213,7 +214,7 @@ describe("OAuthProvider", () => {
     writeFileSync(lock, "other");
     store.tokens = { accessToken: "AT", refreshToken: "RT", expiresAt: now - 1 };
     let slept = 0;
-    const p = new OAuthProvider({ config, store, refresh: refreshImpl, discover: async () => ({ authorize: "a", token: "https://example.com/t" }), now: () => now, lockDir: dir, sleep: async () => { slept += 100; if (slept === 1000) rmSync(lock); } });
+    const p = new OAuthProvider({ config, store, refresh: refreshImpl, discover: async () => ({ authorize: "a", token: "https://example.com/t" }), now: () => now, lockDir: dir, sleep: async () => { slept++; if (slept === 10) rmSync(lock); } });
     expect(await p.getAuthHeader()).toBe("Bearer NEW");
   });
   it("gives up on a stale lock with a leftover fresh claim file instead of spinning", async () => {
@@ -225,6 +226,26 @@ describe("OAuthProvider", () => {
     store.tokens = { accessToken: "AT", refreshToken: "RT", expiresAt: now - 1 };
     const p = new OAuthProvider({ config, store, refresh: refreshImpl, discover: async () => ({ authorize: "a", token: "https://example.com/t" }), now: () => now, lockDir: dir, sleep: async () => {}, lockWaitMs: 0 });
     await expect(p.getAuthHeader()).rejects.toThrow(/busy/);
+  });
+  it("sleeps and exits at the deadline when a stale takeover cannot make progress", async () => {
+    const lock = join(dir, "oauth.lock");
+    writeFileSync(lock, "");
+    const old = new Date(Date.now() - 10 * 60_000);
+    utimesSync(lock, old, old);
+    store.tokens = { accessToken: "AT", refreshToken: "RT", expiresAt: now - 1 };
+    const realWrite = fsp.writeFile;
+    // The claim file can never be created (e.g. EACCES), so every takeover fails without removing the lock.
+    const spy = vi.spyOn(fsp, "writeFile").mockImplementation(((path: any, ...rest: any[]) =>
+      String(path).endsWith(".claim") ? Promise.reject(Object.assign(new Error("denied"), { code: "EACCES" })) : (realWrite as any)(path, ...rest)) as any);
+    let sleeps = 0;
+    const p = new OAuthProvider({ config, store, refresh: refreshImpl, discover: async () => ({ authorize: "a", token: "https://example.com/t" }), now: () => now, lockDir: dir, lockWaitMs: 200, sleep: async (ms) => { sleeps++; expect(ms).toBeGreaterThanOrEqual(100); await new Promise((r) => setTimeout(r, 20)); } });
+    try {
+      await expect(p.getAuthHeader()).rejects.toThrow(/busy/);
+    } finally {
+      spy.mockRestore();
+    }
+    expect(sleeps).toBeGreaterThan(0);
+    expect(sleeps).toBeLessThan(50);
   });
   it("takes over a stale lock file", async () => {
     const lock = join(dir, "oauth.lock");

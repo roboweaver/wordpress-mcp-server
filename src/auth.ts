@@ -220,17 +220,18 @@ export class OAuthProvider implements AuthProvider {
       try {
         const st = await fs.stat(this.lockPath);
         if (Date.now() - st.mtimeMs > LOCK_STALE_MS) {
-          await this.takeOverStale(claimPath, st.ino);
-          continue;
+          // Retry at once only if the stale lock was actually removed; otherwise fall through to the sleep.
+          if (await this.takeOverStale(claimPath, st.ino)) continue;
         }
       } catch {
         continue; // lock vanished; retry immediately
       }
-      await this.sleep(100);
+      await this.sleep(100 + Math.floor(Math.random() * 50));
     }
   }
   /** Removes a stale lock. A claim file serializes takeovers so two processes cannot both delete and then both own it. */
-  private async takeOverStale(claimPath: string, ino: number): Promise<void> {
+  /** Returns true only when the stale lock file was removed. */
+  private async takeOverStale(claimPath: string, ino: number): Promise<boolean> {
     try {
       await fs.writeFile(claimPath, "", { flag: "wx", mode: 0o600 });
     } catch (e) {
@@ -238,16 +239,16 @@ export class OAuthProvider implements AuthProvider {
         // Another process is taking over; clear its claim only if that process died.
         const c = await fs.stat(claimPath).catch(() => null);
         if (c && Date.now() - c.mtimeMs > LOCK_STALE_MS) await fs.unlink(claimPath).catch(() => undefined);
-        await this.sleep(100);
       }
-      return;
+      return false;
     }
     try {
       const st = await fs.stat(this.lockPath).catch(() => null);
       // Delete only the same, still-stale lock we saw; a fresh lock from another process stays.
       if (st && st.ino === ino && Date.now() - st.mtimeMs > LOCK_STALE_MS) {
-        await fs.unlink(this.lockPath).catch(() => undefined);
+        return await fs.unlink(this.lockPath).then(() => true, () => false);
       }
+      return false;
     } finally {
       await fs.unlink(claimPath).catch(() => undefined);
     }
