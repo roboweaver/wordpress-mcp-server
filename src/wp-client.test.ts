@@ -36,6 +36,8 @@ describe("createWPRequester", () => {
     expect(calls[0].url).toBe("https://example.com/wp-json/wp/v2/posts");
     expect(calls[0].headers.Authorization).toBe("Bearer T1");
     expect(calls[0].params).toEqual({ a: 1 });
+    // No request body on GET: CDNs (CloudFront) reject a GET carrying the JSON body "null".
+    expect(calls[0].data).toBeUndefined();
   });
 
   it("stops before any request when validation rejects", async () => {

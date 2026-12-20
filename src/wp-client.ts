@@ -44,7 +44,7 @@ export function createWPRequester(deps: RequesterDeps) {
       method: o.method ?? "GET",
       url,
       headers: { Authorization: header, "Content-Type": "application/json" },
-      data: o.data ?? null,
+      data: o.data,
       params: o.params ?? null,
     });
   }
