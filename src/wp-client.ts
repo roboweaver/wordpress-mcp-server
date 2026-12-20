@@ -17,6 +17,8 @@ export type HttpClient = (config: {
   headers: Record<string, string>;
   data: any;
   params: any;
+  timeout?: number;
+  maxContentLength?: number;
 }) => Promise<{ data: any }>;
 
 export interface RequesterDeps {
@@ -28,6 +30,8 @@ export interface RequesterDeps {
 }
 
 const MAX_UPSTREAM_MESSAGE_LENGTH = 200;
+const REQUEST_TIMEOUT_MS = 30000;
+const MAX_RESPONSE_BYTES = 20 * 1024 * 1024;
 
 /**
  * Builds the WordPress REST requester. The Authorization header is obtained from the
@@ -46,6 +50,8 @@ export function createWPRequester(deps: RequesterDeps) {
       headers: { Authorization: header, "Content-Type": "application/json" },
       data: o.data,
       params: o.params ?? null,
+      timeout: REQUEST_TIMEOUT_MS,
+      maxContentLength: MAX_RESPONSE_BYTES,
     });
   }
 

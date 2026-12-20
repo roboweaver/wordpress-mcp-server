@@ -40,6 +40,12 @@ describe("createWPRequester", () => {
     expect(calls[0].data).toBeUndefined();
   });
 
+  it("sets a request timeout and a response size cap", async () => {
+    const { http, calls } = scripted([{ data: {} }]);
+    await createWPRequester({ config, auth: auth(["Bearer A"]), http, validate: async () => {} })({ endpoint: "posts" });
+    expect(calls[0].timeout).toBe(30000);
+    expect(calls[0].maxContentLength).toBeGreaterThan(0);
+  });
   it("stops before any request when validation rejects", async () => {
     const { http, calls } = scripted([{ data: 1 }]);
     const req = createWPRequester({ config, auth: auth(["Bearer T"]), http, validate: async () => { throw new Error("blocked"); } });
