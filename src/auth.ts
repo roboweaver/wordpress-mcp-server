@@ -54,9 +54,12 @@ export interface OAuthProviderDeps {
 }
 
 const EXPIRY_SKEW_MS = 60_000;
-// The lock is held for at most one token POST (30 s timeout); discovery runs before the lock is taken.
-// The stale threshold is several times that.
-const LOCK_STALE_MS = 180_000;
+// Longest legitimate lock hold: one token POST (30 s timeout) plus up to three Keychain calls (10 s timeout each,
+// see token-store.ts), about 60 s. Discovery runs before the lock is taken.
+// Waiters wait longer than that (90 s) so they outlast a working holder; a lock is stale after 120 s, so after a
+// crashed holder refreshes fail for at most 2 minutes.
+const LOCK_STALE_MS = 120_000;
+const LOCK_WAIT_MS = 90_000;
 const RETRYABLE_REFRESH_MESSAGE = "Could not refresh the WordPress login (temporary failure). Try again shortly.";
 const PERSIST_WARNING =
   "Warning: could not save the refreshed WordPress login tokens to the Keychain. They are kept in memory for this process only; run the login command again if this persists.";
@@ -94,7 +97,7 @@ export class OAuthProvider implements AuthProvider {
     this.lockDir = deps.lockDir ?? join(homedir(), ".wordpress-mcp");
     this.lockPath = join(this.lockDir, "oauth.lock");
     this.sleep = deps.sleep ?? ((ms) => new Promise((r) => setTimeout(r, ms)));
-    this.lockWaitMs = deps.lockWaitMs ?? 15_000;
+    this.lockWaitMs = deps.lockWaitMs ?? LOCK_WAIT_MS;
   }
 
   private isFresh(t: StoredTokens): boolean {
@@ -116,7 +119,11 @@ export class OAuthProvider implements AuthProvider {
   async getAuthHeader(): Promise<string> {
     const tokens = await this.loadTokens();
     if (!tokens) throw new LoginRequiredError();
-    if (tokens.accessToken === this.rejectedAccessToken) throw new LoginRequiredError();
+    if (tokens.accessToken === this.rejectedAccessToken) {
+      // The server rejected this access token. Refresh if a usable refresh token exists, so a transient refresh
+      // failure stays retryable; doRefresh throws LoginRequiredError when there is none or it was rejected.
+      return this.refreshSingleFlight(tokens);
+    }
     if (this.isFresh(tokens)) return `Bearer ${tokens.accessToken}`;
     return this.refreshSingleFlight(tokens);
   }
@@ -196,7 +203,9 @@ export class OAuthProvider implements AuthProvider {
     await fs.mkdir(this.lockDir, { recursive: true, mode: 0o700 });
     const deadline = Date.now() + this.lockWaitMs;
     const claimPath = `${this.lockPath}.claim`;
-    for (;;) {
+    for (let attempt = 0; ; attempt++) {
+      // Checked on every pass, including after a stale takeover, so a leftover claim file cannot make this spin.
+      if (attempt > 0 && Date.now() >= deadline) throw new Error("Token refresh is busy in another process; try again shortly.");
       const owner = randomBytes(16).toString("hex");
       try {
         await fs.writeFile(this.lockPath, owner, { flag: "wx", mode: 0o600 });
@@ -217,7 +226,6 @@ export class OAuthProvider implements AuthProvider {
       } catch {
         continue; // lock vanished; retry immediately
       }
-      if (Date.now() > deadline) throw new Error("Token refresh is busy in another process; try again shortly.");
       await this.sleep(100);
     }
   }

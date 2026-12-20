@@ -17,7 +17,7 @@ namespace {
 	function wp_parse_url( $u ) { return parse_url( $u ); }
 	function untrailingslashit( $s ) { return rtrim( $s, '/' ); }
 	function home_url( $p = '' ) { return 'https://example.com/'; }
-	function site_url( $p = '' ) { return 'https://example.com'; }
+	function site_url( $p = '' ) { return $GLOBALS['site'] ?? 'https://example.com'; }
 	function sanitize_text_field( $s ) { return $s; }
 	function wp_unslash( $s ) { return $s; }
 	function get_option( $k, $d = false ) { return $GLOBALS['opts'][ $k ] ?? $d; }
@@ -97,6 +97,12 @@ namespace {
 	unset( $_SERVER['HTTP_HOST'] );
 	check( 'no host falls back', M\requested_client_url() === $canon );
 	$GLOBALS['opts']['accuweaver_mcp_client_ids'] = '';
+	// A host that only site_url() knows still gets caps.
+	$GLOBALS['site']    = 'https://site.example.com';
+	$GLOBALS['current'] = 'https://site.example.com/wp-json/accuweaver-mcp/v1/client';
+	check( 'site_url host is an MCP client', M\is_mcp_client( $GLOBALS['current'] ) );
+	check( 'site_url host gets caps', M\allowed_caps( array(), array( 'read', 'delete' ) ) !== array() );
+	unset( $GLOBALS['site'] );
 	$resp = M\client_document();
 	check( 'client document is no-store', ( $resp->headers['Cache-Control'] ?? '' ) === 'no-store' && ( $resp->headers['Vary'] ?? '' ) === 'Host' );
 	// Revocation scope.

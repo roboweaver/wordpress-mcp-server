@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { KeychainTokenStore, MemoryTokenStore, type ExecFn } from "./token-store.js";
+import { KeychainTokenStore, MemoryTokenStore, execWithTimeout, KEYCHAIN_TIMEOUT_MESSAGE, type ExecFn } from "./token-store.js";
 
 function fakeKeychain() {
   const items = new Map<string, string>();
@@ -81,5 +81,16 @@ describe("MemoryTokenStore", () => {
     expect((await s.load())?.accessToken).toBe("a");
     await s.clear();
     expect(await s.load()).toBeNull();
+  });
+});
+
+describe("execWithTimeout", () => {
+  it("rejects with a sanitized timeout error when the process hangs", async () => {
+    const err = await execWithTimeout(50)("/bin/sleep", ["5"]).catch((e) => e as Error);
+    expect(err.message).toBe(KEYCHAIN_TIMEOUT_MESSAGE);
+  });
+  it("returns output and exit code for a quick process", async () => {
+    const r = await execWithTimeout(5000)("/bin/sh", ["-c", "echo hi; exit 3"]);
+    expect(r).toEqual({ stdout: "hi\n", stderr: "", code: 3 });
   });
 });

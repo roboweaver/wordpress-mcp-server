@@ -190,12 +190,20 @@ function client_document() {
 }
 
 /**
- * Client IDs treated as the MCP server: the option (comma list), the filter and this plugin's own URL.
+ * Client IDs treated as the MCP server: this plugin's own URL under every allowed host, the option (comma list)
+ * and the filter.
  *
  * @return string[]
  */
 function mcp_client_ids() {
 	$ids = array( client_url() );
+	// The client document is served under every allowed host, so each of them is an MCP client id.
+	$parts = wp_parse_url( client_url() );
+	if ( is_array( $parts ) && ! empty( $parts['scheme'] ) ) {
+		foreach ( allowed_client_hosts() as $host ) {
+			$ids[] = $parts['scheme'] . '://' . $host . ( $parts['path'] ?? '' ) . ( isset( $parts['query'] ) ? '?' . $parts['query'] : '' );
+		}
+	}
 	$opt = get_option( 'accuweaver_mcp_client_ids', '' );
 	if ( is_string( $opt ) && '' !== $opt ) {
 		$ids = array_merge( $ids, explode( ',', $opt ) );

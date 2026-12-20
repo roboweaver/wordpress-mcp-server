@@ -194,6 +194,38 @@ describe("OAuthProvider", () => {
     expect(await p.getAuthHeader()).toBe("Bearer AT2");
   });
 
+  it("a transient refresh failure after a 401 does not latch login-required", async () => {
+    store.tokens = { accessToken: "AT", refreshToken: "RT", expiresAt: now + 3_600_000 };
+    refreshImpl = async () => { throw new EndpointError("boom", 503); };
+    const p = provider();
+    await expect(p.onUnauthorized("Bearer AT")).rejects.toThrow(/temporary failure/);
+    refreshImpl = async () => ({ accessToken: "NEW", refreshToken: "R2", expiresAt: now + 3_600_000 });
+    expect(await p.getAuthHeader()).toBe("Bearer NEW");
+  });
+  it("a rejected access token without a refresh token still requires login", async () => {
+    store.tokens = { accessToken: "AT", expiresAt: now + 3_600_000 };
+    const p = provider();
+    await expect(p.onUnauthorized("Bearer AT")).rejects.toBeInstanceOf(LoginRequiredError);
+    await expect(p.getAuthHeader()).rejects.toBeInstanceOf(LoginRequiredError);
+  });
+  it("waits longer than the longest lock hold and treats the lock as stale only after the wait", async () => {
+    const lock = join(dir, "oauth.lock");
+    writeFileSync(lock, "other");
+    store.tokens = { accessToken: "AT", refreshToken: "RT", expiresAt: now - 1 };
+    let slept = 0;
+    const p = new OAuthProvider({ config, store, refresh: refreshImpl, discover: async () => ({ authorize: "a", token: "https://example.com/t" }), now: () => now, lockDir: dir, sleep: async () => { slept += 100; if (slept === 1000) rmSync(lock); } });
+    expect(await p.getAuthHeader()).toBe("Bearer NEW");
+  });
+  it("gives up on a stale lock with a leftover fresh claim file instead of spinning", async () => {
+    const lock = join(dir, "oauth.lock");
+    writeFileSync(lock, "");
+    const old = new Date(Date.now() - 240_000);
+    utimesSync(lock, old, old);
+    writeFileSync(join(dir, "oauth.lock.claim"), "");
+    store.tokens = { accessToken: "AT", refreshToken: "RT", expiresAt: now - 1 };
+    const p = new OAuthProvider({ config, store, refresh: refreshImpl, discover: async () => ({ authorize: "a", token: "https://example.com/t" }), now: () => now, lockDir: dir, sleep: async () => {}, lockWaitMs: 0 });
+    await expect(p.getAuthHeader()).rejects.toThrow(/busy/);
+  });
   it("takes over a stale lock file", async () => {
     const lock = join(dir, "oauth.lock");
     writeFileSync(lock, "");

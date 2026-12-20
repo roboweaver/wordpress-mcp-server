@@ -27,9 +27,18 @@ export type ExecFn = (file: string, args: string[], stdin?: string) => Promise<E
 export const KEYCHAIN_SERVICE = "wordpress-mcp-oauth";
 const SECURITY_BIN = "/usr/bin/security";
 
-const defaultExec: ExecFn = (file, args, stdin) =>
+/** A locked Keychain or a UI prompt can block `security` indefinitely, so every call is bounded. */
+const EXEC_TIMEOUT_MS = 10_000;
+export const KEYCHAIN_TIMEOUT_MESSAGE =
+  "The macOS Keychain did not respond in time (it may be locked or waiting for a prompt). Unlock it and try again.";
+export function execWithTimeout(timeoutMs: number): ExecFn {
+  return (file, args, stdin) =>
   new Promise((resolve, reject) => {
-    const child = execFile(file, args, { maxBuffer: 1024 * 1024 }, (err, stdout, stderr) => {
+    const child = execFile(file, args, { maxBuffer: 1024 * 1024, timeout: timeoutMs, killSignal: "SIGKILL" }, (err, stdout, stderr) => {
+      if (err && (err as { killed?: boolean }).killed) {
+        reject(new Error(KEYCHAIN_TIMEOUT_MESSAGE));
+        return;
+      }
       if (err && typeof (err as NodeJS.ErrnoException).code !== "number") {
         reject(new Error("Could not run the macOS security tool."));
         return;
@@ -39,6 +48,8 @@ const defaultExec: ExecFn = (file, args, stdin) =>
     });
     if (stdin !== undefined) child.stdin?.end(stdin);
   });
+}
+const defaultExec: ExecFn = execWithTimeout(EXEC_TIMEOUT_MS);
 
 /**
  * macOS Keychain store using /usr/bin/security. Writes go through `security -i`
