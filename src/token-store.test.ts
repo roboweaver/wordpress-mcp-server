@@ -89,6 +89,13 @@ describe("execWithTimeout", () => {
     const err = await execWithTimeout(50)("/bin/sleep", ["5"]).catch((e) => e as Error);
     expect(err.message).toBe(KEYCHAIN_TIMEOUT_MESSAGE);
   });
+  it("does not crash on a stdin write error when the child exits or is killed early", async () => {
+    const big = "x".repeat(4 * 1024 * 1024);
+    const r = await execWithTimeout(5000)("/bin/sh", ["-c", "exit 0"], big).catch((e) => e);
+    expect(r).toBeDefined();
+    const killed = await execWithTimeout(50)("/bin/sleep", ["5"], big).catch((e) => e as Error);
+    expect((killed as Error).message).toBe(KEYCHAIN_TIMEOUT_MESSAGE);
+  });
   it("returns output and exit code for a quick process", async () => {
     const r = await execWithTimeout(5000)("/bin/sh", ["-c", "echo hi; exit 3"]);
     expect(r).toEqual({ stdout: "hi\n", stderr: "", code: 3 });

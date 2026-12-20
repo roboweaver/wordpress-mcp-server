@@ -46,7 +46,12 @@ export function execWithTimeout(timeoutMs: number): ExecFn {
       const code = err ? ((err as NodeJS.ErrnoException).code as unknown as number) : 0;
       resolve({ stdout: String(stdout), stderr: String(stderr), code });
     });
-    if (stdin !== undefined) child.stdin?.end(stdin);
+    if (stdin !== undefined) {
+      // EPIPE or a destroyed stream (e.g. the child was killed by the timeout) must not become an uncaught exception;
+      // the execFile callback decides the outcome.
+      child.stdin?.on("error", () => undefined);
+      child.stdin?.end(stdin);
+    }
   });
 }
 const defaultExec: ExecFn = execWithTimeout(EXEC_TIMEOUT_MS);
