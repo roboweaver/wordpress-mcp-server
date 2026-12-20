@@ -22,6 +22,7 @@ const REST_ROUTE       = '/client';
 const DEFAULT_LIFETIME = 4 * HOUR_IN_SECONDS;
 const MIN_LIFETIME     = 5 * MINUTE_IN_SECONDS;
 const MAX_LIFETIME     = 2 * WEEK_IN_SECONDS;
+const USER_ADMIN_SCOPE = 'users';
 const REDIRECT_URI     = 'http://127.0.0.1:53682/callback';
 
 /**
@@ -43,15 +44,37 @@ function client_url() {
 }
 
 /**
- * The client document URL as the requester reached it. IndieAuth requires the client_id in the
- * document to equal the URL it was fetched from, so the host comes from the request when it is a plain host[:port].
+ * Hosts (host[:port], lower case) the client document may be served under: the home and site URLs and the hosts of
+ * the accuweaver_mcp_client_ids option, for container host names such as `wordpress` or `wp-web-pod:8090`.
+ *
+ * @return string[]
+ */
+function allowed_client_hosts() {
+	$urls = array( home_url(), site_url() );
+	$opt  = get_option( 'accuweaver_mcp_client_ids', '' );
+	if ( is_string( $opt ) && '' !== $opt ) {
+		$urls = array_merge( $urls, explode( ',', $opt ) );
+	}
+	$hosts = array();
+	foreach ( $urls as $url ) {
+		$parts = wp_parse_url( trim( (string) $url ) );
+		if ( is_array( $parts ) && ! empty( $parts['host'] ) ) {
+			$hosts[] = strtolower( $parts['host'] ) . ( isset( $parts['port'] ) ? ':' . $parts['port'] : '' );
+		}
+	}
+	return array_values( array_unique( $hosts ) );
+}
+/**
+ * The client document URL as the requester reached it. IndieAuth requires the client_id in the document to equal
+ * the URL it was fetched from, so the request host is used, but only when it is on the allowlist. Anything else
+ * (a forged Host header) gets the canonical URL.
  *
  * @return string
  */
 function requested_client_url() {
 	$url  = client_url();
-	$host = isset( $_SERVER['HTTP_HOST'] ) ? sanitize_text_field( wp_unslash( $_SERVER['HTTP_HOST'] ) ) : '';
-	if ( '' === $host || ! preg_match( '/^[A-Za-z0-9.\-]+(:[0-9]{1,5})?$/', $host ) ) {
+	$host = isset( $_SERVER['HTTP_HOST'] ) ? strtolower( sanitize_text_field( wp_unslash( $_SERVER['HTTP_HOST'] ) ) ) : '';
+	if ( '' === $host || ! preg_match( '/^[a-z0-9.\-]+(:[0-9]{1,5})?$/', $host ) || ! in_array( $host, allowed_client_hosts(), true ) ) {
 		return $url;
 	}
 	$parts = wp_parse_url( $url );
@@ -60,7 +83,6 @@ function requested_client_url() {
 	}
 	return $parts['scheme'] . '://' . $host . ( $parts['path'] ?? '' ) . ( isset( $parts['query'] ) ? '?' . $parts['query'] : '' );
 }
-
 /**
  * Admin notice shown while IndieAuth is missing. The plugin registers nothing else in that case.
  */
@@ -156,7 +178,15 @@ function client_document() {
 	 * @param array $document Client document.
 	 */
 	$document = apply_filters( 'accuweaver_mcp_client_document', $document );
-	return new \WP_REST_Response( $document, 200, array( 'Content-Type' => 'application/json' ) );
+	return new \WP_REST_Response(
+		$document,
+		200,
+		array(
+			'Content-Type'  => 'application/json',
+			'Cache-Control' => 'no-store',
+			'Vary'          => 'Host',
+		)
+	);
 }
 
 /**
@@ -233,7 +263,9 @@ function is_mcp_client_any_host( $client_id ) {
  * scopes on the token. The user's real role still limits them.
  *
  * Only what the tools in src/index.ts use: users (list, create, update, delete) and categories. Posts and
- * comments need no extra caps. The user-admin caps sit in the default scope and are bounded by the user's role.
+ * comments need no extra caps. The user-management caps (create, edit, promote, delete users) are NOT part of
+ * the default scope: they need the opt-in `users` scope (set WP_OAUTH_SCOPE to include it), so a default login
+ * cannot be used to create or promote administrators.
  *
  * @return array<int,array{scopes:string[],caps:string[]}>
  */
@@ -248,12 +280,8 @@ function cap_groups() {
 			'caps'   => array( 'manage_categories' ),
 		),
 		array(
-			'scopes' => array( 'create', 'update' ),
-			'caps'   => array( 'create_users', 'edit_users', 'promote_users' ),
-		),
-		array(
-			'scopes' => array( 'delete' ),
-			'caps'   => array( 'delete_users' ),
+			'scopes' => array( USER_ADMIN_SCOPE ),
+			'caps'   => array( 'create_users', 'edit_users', 'promote_users', 'delete_users' ),
 		),
 	);
 }
