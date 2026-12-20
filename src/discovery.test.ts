@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach } from "vitest";
+import { describe, it, expect, beforeEach, vi } from "vitest";
 import { discoverEndpoints, parseLinkMetadata, type DiscoveryConfig, type Endpoints, type HttpGet } from "./discovery.js";
 
 const SITE = "https://example.com";
@@ -119,5 +119,32 @@ describe("discoverEndpoints", () => {
     const before = empty.urls.length;
     await expect(discoverEndpoints(cfg, { http: empty.http, cache: c2 })).rejects.toThrow();
     expect(empty.urls.length).toBeGreaterThan(before);
+  });
+  it("treats a malformed Link metadata target as absent and uses the fallbacks", async () => {
+    const f = fake({
+      [`${SITE}/`]: { status: 200, headers: { link: `<http://[bad>; rel="indieauth-metadata"` } },
+      [`${SITE}/.well-known/oauth-authorization-server/wp-json/indieauth/1.0`]: { status: 200, data: META },
+    });
+    const e = await discoverEndpoints(cfg, { http: f.http, cache });
+    expect(e.token).toBe(META.token_endpoint);
+  });
+  it("uses a short per-request timeout", async () => {
+    const timeouts: number[] = [];
+    const http: HttpGet = async (c) => { timeouts.push(c.timeout); return { status: 404, data: "", headers: {} }; };
+    await expect(discoverEndpoints(cfg, { http, cache })).rejects.toThrow(/Could not discover/);
+    expect(timeouts.length).toBe(4);
+    expect(Math.max(...timeouts)).toBeLessThanOrEqual(10000);
+  });
+  it("stops probing once the overall deadline has passed", async () => {
+    let t = 1_000_000;
+    const spy = vi.spyOn(Date, "now").mockImplementation(() => t);
+    let n = 0;
+    const http: HttpGet = async () => { n++; t += 15000; return { status: 404, data: "", headers: {} }; };
+    try {
+      await expect(discoverEndpoints(cfg, { http, cache })).rejects.toThrow(/Could not discover/);
+    } finally {
+      spy.mockRestore();
+    }
+    expect(n).toBe(2);
   });
 });

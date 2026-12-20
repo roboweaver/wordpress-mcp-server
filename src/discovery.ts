@@ -42,14 +42,20 @@ export function clearDiscoveryCache(): void {
 /** Path-suffixed RFC 8414 location of the IndieAuth plugin's metadata (issuer {origin}/wp-json/indieauth/1.0). */
 const INDIEAUTH_WELLKNOWN = "/.well-known/oauth-authorization-server/wp-json/indieauth/1.0";
 
+/** Per-request and overall limits so a slow site cannot block a tool call for minutes. */
+const DISCOVERY_REQUEST_TIMEOUT_MS = 8000;
+const DISCOVERY_TOTAL_MS = 20000;
 class DiscoveryFailed extends Error {}
 
 async function getJson(
   url: string,
   config: DiscoveryConfig,
   http: HttpGet,
-  accept: string
+  accept: string,
+  deadline: number
 ): Promise<{ status: number; data: any; headers: Record<string, any> }> {
+  const remaining = deadline - Date.now();
+  if (remaining <= 0) throw new DiscoveryFailed("deadline exceeded");
   await validateTarget(url, config as WPConfig);
   try {
     return await http({
@@ -57,7 +63,7 @@ async function getJson(
       url,
       headers: { Accept: accept },
       maxRedirects: 0,
-      timeout: 30000,
+      timeout: Math.min(DISCOVERY_REQUEST_TIMEOUT_MS, remaining),
       maxContentLength: 2 * 1024 * 1024,
       validateStatus: () => true,
     });
@@ -108,11 +114,11 @@ function endpointsFromMetadata(data: any, origin: string): Endpoints | null {
   return { authorize: data.authorization_endpoint, token: data.token_endpoint, revocation };
 }
 
-async function fetchMetadata(url: string, origin: string, config: DiscoveryConfig, http: HttpGet): Promise<Endpoints | null> {
+async function fetchMetadata(url: string, origin: string, config: DiscoveryConfig, http: HttpGet, deadline: number): Promise<Endpoints | null> {
   if (!sameOrigin(url, origin)) return null;
   let res;
   try {
-    res = await getJson(url, config, http, "application/json");
+    res = await getJson(url, config, http, "application/json", deadline);
   } catch (e) {
     if (e instanceof DiscoveryFailed) return null;
     throw e;
@@ -122,17 +128,23 @@ async function fetchMetadata(url: string, origin: string, config: DiscoveryConfi
 }
 
 async function discover(config: DiscoveryConfig, http: HttpGet): Promise<Endpoints> {
+  const deadline = Date.now() + DISCOVERY_TOTAL_MS;
   const origin = new URL(config.siteUrl).origin;
   let found: Endpoints | null = null;
 
   // 1. Link: <...>; rel="indieauth-metadata" on the site home page.
   try {
-    const home = await getJson(config.siteUrl + "/", config, http, "text/html,*/*");
+    const home = await getJson(config.siteUrl + "/", config, http, "text/html,*/*", deadline);
     if (home.status === 200) {
       const target = parseLinkMetadata(home.headers?.link ?? home.headers?.Link);
       if (target) {
-        const abs = new URL(target, config.siteUrl + "/").toString();
-        found = await fetchMetadata(abs, origin, config, http);
+        let abs: string | null = null;
+        try {
+          abs = new URL(target, config.siteUrl + "/").toString();
+        } catch {
+          // A malformed Link target counts as no Link metadata; try the well-known fallbacks.
+        }
+        if (abs) found = await fetchMetadata(abs, origin, config, http, deadline);
       }
     }
   } catch (e) {
@@ -143,7 +155,7 @@ async function discover(config: DiscoveryConfig, http: HttpGet): Promise<Endpoin
   const fallbacks = [INDIEAUTH_WELLKNOWN, "/.well-known/oauth-authorization-server", "/.well-known/openid-configuration"];
   for (const path of fallbacks) {
     if (found) break;
-    found = await fetchMetadata(origin + path, origin, config, http);
+    found = await fetchMetadata(origin + path, origin, config, http, deadline);
   }
 
   if (!found) {
