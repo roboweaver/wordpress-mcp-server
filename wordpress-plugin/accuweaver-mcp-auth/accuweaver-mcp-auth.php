@@ -199,12 +199,41 @@ function is_mcp_client( $client_id ) {
 	$client_id = normalize_client_id( $client_id );
 	return '' !== $client_id && in_array( $client_id, mcp_client_ids(), true );
 }
+/**
+ * Path and query of a URL, without scheme and host.
+ *
+ * @param string $url URL.
+ * @return string
+ */
+function document_path( $url ) {
+	$parts = wp_parse_url( $url );
+	if ( ! is_array( $parts ) || empty( $parts['path'] ) ) {
+		return '';
+	}
+	return untrailingslashit( $parts['path'] ) . ( isset( $parts['query'] ) ? '?' . $parts['query'] : '' );
+}
+/**
+ * Whether a stored client ID is an MCP client, ignoring the host. The client document echoes the request host,
+ * so tokens issued under another host name (www vs apex, origin vs CDN) carry a different client_id. Used only
+ * to revoke tokens on logout, never to grant capabilities.
+ *
+ * @param mixed $client_id Client ID.
+ * @return bool
+ */
+function is_mcp_client_any_host( $client_id ) {
+	if ( is_mcp_client( $client_id ) ) {
+		return true;
+	}
+	$client_id = normalize_client_id( $client_id );
+	return '' !== $client_id && document_path( $client_id ) === document_path( client_url() );
+}
 
 /**
  * Capabilities the MCP tools need that no IndieAuth scope grants. Each group needs one of the listed
  * scopes on the token. The user's real role still limits them.
  *
- * Derived from the endpoints in src/index.ts: users, posts, comments, categories (and tags and pages).
+ * Only what the tools in src/index.ts use: users (list, create, update, delete) and categories. Posts and
+ * comments need no extra caps. The user-admin caps sit in the default scope and are bounded by the user's role.
  *
  * @return array<int,array{scopes:string[],caps:string[]}>
  */
@@ -216,15 +245,15 @@ function cap_groups() {
 		),
 		array(
 			'scopes' => array( 'create', 'update', 'delete' ),
-			'caps'   => array( 'moderate_comments', 'manage_categories' ),
+			'caps'   => array( 'manage_categories' ),
 		),
 		array(
 			'scopes' => array( 'create', 'update' ),
-			'caps'   => array( 'edit_pages', 'edit_published_pages', 'edit_others_pages', 'publish_pages', 'create_users', 'edit_users', 'promote_users' ),
+			'caps'   => array( 'create_users', 'edit_users', 'promote_users' ),
 		),
 		array(
 			'scopes' => array( 'delete' ),
-			'caps'   => array( 'delete_pages', 'delete_published_pages', 'delete_others_pages', 'delete_users' ),
+			'caps'   => array( 'delete_users' ),
 		),
 	);
 }
@@ -263,7 +292,7 @@ function revoke_on_logout( $user_id ) {
 	foreach ( array( '_indieauth_token_', '_indieauth_refresh_', '_indieauth_code_' ) as $prefix ) {
 		$store = new Token_User( $prefix, $user_id );
 		foreach ( $store->get_all() as $key => $info ) {
-			if ( is_array( $info ) && isset( $info['client_id'] ) && is_mcp_client( $info['client_id'] ) ) {
+			if ( is_array( $info ) && isset( $info['client_id'] ) && is_mcp_client_any_host( $info['client_id'] ) ) {
 				$store->destroy( $key );
 			}
 		}
