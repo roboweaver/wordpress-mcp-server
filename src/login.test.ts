@@ -190,6 +190,20 @@ describe("runLogout", () => {
     expect(store.tokens).toBeNull();
     expect(out.join("\n")).toContain("no revocation endpoint");
   });
+  it("reports local removal failure instead of claiming removed locally", async () => {
+    const store = new MemoryTokenStore();
+    store.tokens = { accessToken: "AT-SECRET", refreshToken: "RT-SECRET" };
+    store.clear = async () => { throw new Error("Could not remove the item from the macOS Keychain (exit code 36)."); };
+    const f = fakeHttp();
+    const out: string[] = [];
+    const ok = await runLogout({ config: cfg, store, deps: { log: (l) => out.push(l), http: f.http } });
+    expect(ok).toBe(false);
+    expect(f.calls.length).toBe(2);
+    const text = out.join("\n");
+    expect(text).toContain("could NOT be removed locally");
+    expect(text).not.toContain("removed locally.");
+    expect(text).not.toContain("SECRET");
+  });
   it("does nothing harmful when not logged in", async () => {
     const store = new MemoryTokenStore();
     const f = fakeHttp();

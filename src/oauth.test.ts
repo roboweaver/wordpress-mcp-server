@@ -131,6 +131,17 @@ describe("token endpoint", () => {
   });
 });
 
+describe("postForm size caps", () => {
+  it("passes maxContentLength and maxBodyLength to the HTTP client", async () => {
+    let seen: any;
+    await revokeToken(
+      { config: cfg("http://127.0.0.1:1/r"), revocationUrl: "http://127.0.0.1:1/r", http: async (c) => { seen = c; return { status: 200, data: {} }; } },
+      "t", "access_token"
+    );
+    expect(seen.maxContentLength).toBe(1_048_576);
+    expect(seen.maxBodyLength).toBe(1_048_576);
+  });
+});
 describe("revokeToken", () => {
   it("posts token, hint and client_id", async () => {
     const s = await fakeTokenServer((_b, res) => { res.writeHead(200).end(); });

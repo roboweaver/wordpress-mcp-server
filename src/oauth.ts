@@ -30,8 +30,12 @@ export type HttpPost = (config: {
   headers: Record<string, string>;
   maxRedirects: 0;
   timeout: number;
+  maxContentLength: number;
+  maxBodyLength: number;
 }) => Promise<{ status: number; data: any }>;
 
+/** Cap on token/refresh/revocation request and response bodies (1 MiB). */
+export const MAX_TOKEN_RESPONSE_BYTES = 1_048_576;
 export const defaultHttp: HttpPost = (cfg) => axios(cfg);
 
 const b64url = (buf: Buffer): string => buf.toString("base64url");
@@ -119,6 +123,8 @@ async function postForm(
       headers: { "Content-Type": "application/x-www-form-urlencoded", Accept: "application/json" },
       maxRedirects: 0,
       timeout: 30000,
+      maxContentLength: MAX_TOKEN_RESPONSE_BYTES,
+      maxBodyLength: MAX_TOKEN_RESPONSE_BYTES,
     });
   } catch (error) {
     if (axios.isAxiosError(error) && error.response) {

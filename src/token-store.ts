@@ -99,8 +99,9 @@ export class KeychainTokenStore implements TokenStore {
 
   private async remove(account: string): Promise<void> {
     this.assertPlatform();
-    // Exit code 44 (item not found) is fine.
-    await this.exec(SECURITY_BIN, ["delete-generic-password", "-s", KEYCHAIN_SERVICE, "-a", account]);
+    const r = await this.exec(SECURITY_BIN, ["delete-generic-password", "-s", KEYCHAIN_SERVICE, "-a", account]);
+    // Exit code 44 (item not found) is fine; anything else means the item may still be present.
+    if (r.code !== 0 && r.code !== 44) throw new Error(`Could not remove the item from the macOS Keychain (exit code ${r.code}).`);
   }
 
   async load(): Promise<StoredTokens | null> {

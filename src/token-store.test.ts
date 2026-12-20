@@ -67,6 +67,14 @@ describe("KeychainTokenStore", () => {
     expect(await store.loadClientSecret()).toBe("s");
   });
 
+  it("clear accepts 'not found' (44) and throws a sanitized error on other failures", async () => {
+    const k = fakeKeychain();
+    const store = new KeychainTokenStore("https://example.com", k.exec, "darwin");
+    await expect(store.clear()).resolves.toBeUndefined();
+    const bad = new KeychainTokenStore("https://example.com", async () => ({ stdout: "", stderr: "SECRET-DETAIL", code: 36 }), "darwin");
+    await expect(bad.clear()).rejects.toThrow(/Could not remove the item from the macOS Keychain \(exit code 36\)\./);
+    await expect(bad.clear()).rejects.not.toThrow(/SECRET-DETAIL/);
+  });
   it("throws on non-darwin platforms", async () => {
     const store = new KeychainTokenStore("https://example.com", fakeKeychain().exec, "linux");
     await expect(store.load()).rejects.toThrow(/No secure token store/);

@@ -129,8 +129,15 @@ export async function runLogout({ config, store, deps }: { config: WPConfig; sto
     }
   } catch {
     reason = "the revocation endpoint could not be reached";
-  } finally {
-    await store.clear();
+  }
+  let cleared = true;
+  await store.clear().catch(() => { cleared = false; });
+  if (!cleared) {
+    deps.log(
+      `Logout of ${config.siteUrl} incomplete: the stored tokens could NOT be removed locally from the macOS Keychain` +
+        (revoked ? " (they were revoked at the server)." : `, and they were not revoked at the server (${reason}).`)
+    );
+    return false;
   }
   deps.log(
     revoked
