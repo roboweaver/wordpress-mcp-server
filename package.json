@@ -11,7 +11,10 @@
     "build": "tsc",
     "start": "node build/index.js",
     "dev": "tsc -w",
-    "test": "vitest run"
+    "test": "vitest run",
+    "plugin:bump": "node scripts/plugin-release.mjs",
+    "plugin:zip": "node scripts/plugin-zip.mjs",
+    "plugin:check": "node scripts/plugin-check.mjs"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.29.0",

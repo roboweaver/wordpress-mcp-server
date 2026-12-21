@@ -2,7 +2,7 @@
 Requires at least: 6.4
 Tested up to: 6.8
 Requires PHP: 7.4
-Stable tag: 0.1.0
+Stable tag: 0.2.0
 License: MIT
 
 Companion plugin for the WordPress MCP server's IndieAuth login. Requires the IndieAuth plugin (5.1.0 or later).
@@ -20,5 +20,10 @@ Companion plugin for the WordPress MCP server's IndieAuth login. Requires the In
 * Upstream: open a PR to https://github.com/indieweb/wordpress-indieauth so the "redirect URL does not match the domain of the client ID" warning (templates/indieauth-notices.php) is skipped when the redirect_uri is listed in the client's published metadata (redirect_uris of the client document). Then remove the redirect-note stylesheet from this plugin. Not opened yet.
 == Changelog ==
 
+= 0.2.0 =
+* Replaces IndieAuth's "redirect URL does not match the domain of the client ID" warning with a neutral note for MCP clients whose redirect URI exactly matches the client document (login_head stylesheet; other clients keep the warning).
+* Builds the client document through one function and checks redirect URIs against it.
+* Adds a readme follow-up for the upstream IndieAuth change.
+* Version is now bumped with `npm run plugin:bump` in the repo and checked in CI.
 = 0.1.0 =
 Initial release.

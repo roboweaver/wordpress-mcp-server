@@ -2,7 +2,7 @@
 /**
  * Plugin Name:       AccuWeaver MCP Auth
  * Description:       Companion for the WordPress MCP server login via IndieAuth: serves the MCP client document, sets a short default token lifetime, grants the extra capabilities the MCP tools need, and revokes the MCP tokens when the user logs out of WordPress.
- * Version:           0.1.0
+ * Version:           0.2.0
  * Requires at least: 6.4
  * Requires PHP:      7.4
  * License:           MIT
