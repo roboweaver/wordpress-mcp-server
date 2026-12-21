@@ -218,6 +218,21 @@ npm run dev     # watch mode (recompile on change)
 
 Unit tests cover target validation / SSRF guard (`validateTarget`), configuration loading (`loadConfig`), the Keychain store, the OAuth helpers (PKCE, token requests, loopback listener), the auth providers, the request client, and the `login` and `logout` commands and endpoint discovery.
 
+## Plugin versioning and release
+
+The plugin version has one source: the `Version:` header in `wordpress-plugin/accuweaver-mcp-auth/accuweaver-mcp-auth.php`. The `Stable tag:` in `readme.txt` is written from it and checked against it.
+
+```bash
+npm run plugin:bump -- patch        # or minor, major, or an explicit X.Y.Z
+# edit the TODO line under == Changelog == in readme.txt, then:
+npm run plugin:zip                  # builds dist/accuweaver-mcp-auth-<version>.zip (tests/ excluded)
+npm run plugin:check                # local version of the CI check (default base: origin/main)
+```
+
+`plugin:bump` updates both fields, adds a changelog stub, and builds the zip. Add `--no-zip` to skip the build. The zip is reproducible (fixed timestamps, sorted entries) and `dist/` is gitignored. Upload it in wp-admin under Plugins > Add New > Upload Plugin, then choose "Replace current with uploaded".
+
+The CI workflow (`.github/workflows/ci.yml`, on pull requests) runs the build and tests, `php -l` and the plugin tests, and `plugin:check`. The check fails when the two version fields disagree, or when any file under `wordpress-plugin/accuweaver-mcp-auth/` other than `tests/` changed against the base branch without a higher version. That includes `readme.txt`, because it ships in the zip.
+
 ## License
 
 This project is licensed under the ISC License.
