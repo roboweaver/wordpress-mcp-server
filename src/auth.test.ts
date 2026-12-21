@@ -5,13 +5,15 @@ import { join } from "node:path";
 import { promises as fsp } from "node:fs";
 import type { WPConfig } from "./config.js";
 import { EndpointError } from "./oauth.js";
-import { AppPasswordProvider, LoginRequiredError, OAuthProvider, type RefreshFn } from "./auth.js";
+import { AppPasswordProvider, AutoLoginProvider, LoginPendingError, LoginRequiredError, OAuthProvider, type RefreshFn } from "./auth.js";
+import { AutoLoginManager } from "./auto-login.js";
+import { createWPRequester } from "./wp-client.js";
 import { MemoryTokenStore } from "./token-store.js";
 
 const config = {
   siteUrl: "https://example.com", authMethod: "oauth", oauthClientId: "cid",
   oauthScope: "read",
-  oauthRedirectPort: 53682, allowInsecureHttp: false, allowPrivateHosts: false, allowDestructive: false,
+  oauthRedirectPort: 53682, oauthAutoLogin: true, allowInsecureHttp: false, allowPrivateHosts: false, allowDestructive: false,
 } as WPConfig;
 
 let dir: string;
@@ -292,5 +294,69 @@ describe("AppPasswordProvider", () => {
     const p = new AppPasswordProvider({ username: "u", password: "p" });
     expect(await p.getAuthHeader()).toBe(`Basic ${Buffer.from("u:p").toString("base64")}`);
     expect(await p.onUnauthorized()).toBeNull();
+  });
+});
+describe("LoginRequiredError and AutoLoginProvider", () => {
+  const login = (status: string, message?: string) => ({ requestLogin: vi.fn(async () => ({ status: status as never, message })) });
+  it("LoginRequiredError keeps its default message and accepts a custom one", () => {
+    expect(new LoginRequiredError().message).toMatch(/Run: node .* login$/);
+    expect(new LoginRequiredError("custom").message).toBe("custom");
+    expect(new LoginPendingError("p")).toBeInstanceOf(LoginRequiredError);
+  });
+  it("passes through a working inner provider without asking the manager", async () => {
+    store.tokens = { accessToken: "AT", expiresAt: now + 3_600_000 };
+    const m = login("opened", "pending");
+    expect(await new AutoLoginProvider(provider(), m).getAuthHeader()).toBe("Bearer AT");
+    expect(m.requestLogin).not.toHaveBeenCalled();
+  });
+  it("turns login-required into a pending error for pending statuses (getAuthHeader and onUnauthorized)", async () => {
+    const m = login("opened", "Login page opened. Approve it, then retry.");
+    const p = new AutoLoginProvider(provider(), m);
+    await expect(p.getAuthHeader()).rejects.toThrow(LoginPendingError);
+    await expect(p.getAuthHeader()).rejects.toThrow("Login page opened. Approve it, then retry.");
+    await expect(p.onUnauthorized("Bearer X")).rejects.toThrow(LoginPendingError);
+    expect(m.requestLogin).toHaveBeenCalledWith("tool");
+  });
+  it("keeps the original message for disabled, logged-out and failed", async () => {
+    for (const status of ["disabled", "logged-out", "failed"]) {
+      const err = await new AutoLoginProvider(provider(), login(status)).getAuthHeader().catch((e) => e as Error);
+      expect(err).toBeInstanceOf(LoginRequiredError);
+      expect(err).not.toBeInstanceOf(LoginPendingError);
+      expect(err.message).toMatch(/Not logged in to WordPress.*login$/);
+    }
+  });
+  it("keeps the original error when the manager throws", async () => {
+    const m = { requestLogin: vi.fn(async () => { throw new Error("boom"); }) };
+    await expect(new AutoLoginProvider(provider(), m).getAuthHeader()).rejects.toThrow(/Not logged in/);
+  });
+  it("does not intercept non-login errors", async () => {
+    store.tokens = { accessToken: "AT", refreshToken: "RT", expiresAt: now - 1000 };
+    refreshImpl = async () => { throw new Error("net"); };
+    const m = login("opened", "pending");
+    await expect(new AutoLoginProvider(provider(), m).getAuthHeader()).rejects.toThrow(/temporary failure/);
+    expect(m.requestLogin).not.toHaveBeenCalled();
+  });
+  it("returns the pending message through createWPRequester unchanged", async () => {
+    const auth = new AutoLoginProvider(provider(), login("opened", "Login page opened. Approve it, then retry."));
+    const req = createWPRequester({ config, auth, http: (async () => ({ data: {} })) as never, validate: async () => undefined });
+    await expect(req({ endpoint: "posts" })).rejects.toThrow("Login page opened. Approve it, then retry.");
+  });
+  it("succeeds after the login stores tokens, without recreating the provider", async () => {
+    const m = new AutoLoginManager({
+      config, store, stateDir: dir, platform: "darwin", env: {}, log: () => undefined,
+      openBrowser: async () => undefined,
+      discover: async () => ({ authorize: "https://example.com/a", token: "https://example.com/t" }),
+    });
+    const auth = new AutoLoginProvider(provider(), m);
+    const http = vi.fn(async () => ({ data: { ok: true } }));
+    const req = createWPRequester({ config, auth, http: http as never, validate: async () => undefined });
+    // The loopback port 53682 may be taken on a dev machine; only the pending path matters here.
+    const first = await req({ endpoint: "posts" }).catch((e) => e as Error);
+    m.cancel();
+    expect(first).toBeInstanceOf(LoginRequiredError);
+    expect(http).not.toHaveBeenCalled();
+    store.tokens = { accessToken: "AT-LATER", expiresAt: now + 3_600_000 };
+    expect(await req({ endpoint: "posts" })).toEqual({ ok: true });
+    expect((http.mock.calls[0] as unknown[])[0]).toMatchObject({ headers: { Authorization: "Bearer AT-LATER" } });
   });
 });

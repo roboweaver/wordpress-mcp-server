@@ -21,6 +21,8 @@ export interface WPConfig {
   oauthRevocationUrl?: string;
   oauthScope: string;
   oauthRedirectPort: number;
+  /** Start the browser login automatically when credentials are missing or expired (default true). */
+  oauthAutoLogin: boolean;
   allowInsecureHttp: boolean;
   allowPrivateHosts: boolean;
   allowDestructive: boolean;
@@ -55,6 +57,7 @@ const configSchema = z
     .min(1024, "WP_OAUTH_REDIRECT_PORT must be an integer between 1024 and 65535")
     .max(65535, "WP_OAUTH_REDIRECT_PORT must be an integer between 1024 and 65535")
     .default(53682),
+  oauthAutoLogin: z.boolean().default(true),
   allowInsecureHttp: z.boolean().default(false),
   allowPrivateHosts: z.boolean().default(false),
   allowDestructive: z.boolean().default(false),
@@ -85,6 +88,10 @@ function parseBool(value: string | undefined): boolean {
   return value?.toLowerCase() === "true";
 }
 
+/** Default-true toggle: only the string "false" (case-insensitive) disables. */
+function parseDefaultTrue(value: string | undefined): boolean {
+  return value?.trim().toLowerCase() !== "false";
+}
 /** Parse a port string; non-numeric input yields NaN so validation rejects it. */
 function parsePort(value: string): number {
   return /^\d+$/.test(value.trim()) ? Number(value.trim()) : NaN;
@@ -146,6 +153,7 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
   let oauthRevocationUrl: string | undefined = env.WP_OAUTH_REVOCATION_URL || undefined;
   let oauthScope: string | undefined = env.WP_OAUTH_SCOPE || undefined;
   let oauthRedirectPort: unknown = env.WP_OAUTH_REDIRECT_PORT ? parsePort(env.WP_OAUTH_REDIRECT_PORT) : undefined;
+  let oauthAutoLogin = parseDefaultTrue(env.WP_OAUTH_AUTO_LOGIN);
   let allowInsecureHttp = parseBool(env.WP_ALLOW_INSECURE_HTTP);
   let allowPrivateHosts = parseBool(env.WP_ALLOW_PRIVATE_HOSTS);
   let allowDestructive = parseBool(env.WP_ALLOW_DESTRUCTIVE);
@@ -164,6 +172,9 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
     if (fileConfig.oauthRevocationUrl !== undefined) oauthRevocationUrl = String(fileConfig.oauthRevocationUrl);
     if (fileConfig.oauthScope !== undefined) oauthScope = String(fileConfig.oauthScope);
     if (fileConfig.oauthRedirectPort !== undefined) oauthRedirectPort = parsePort(String(fileConfig.oauthRedirectPort));
+    if (fileConfig.oauthAutoLogin !== undefined) {
+      oauthAutoLogin = fileConfig.oauthAutoLogin === false ? false : parseDefaultTrue(String(fileConfig.oauthAutoLogin));
+    }
     if (fileConfig.username !== undefined) username = String(fileConfig.username);
     if (fileConfig.password !== undefined) password = String(fileConfig.password);
     if (fileConfig.allowInsecureHttp !== undefined) {
@@ -199,6 +210,7 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
     oauthRevocationUrl,
     oauthScope,
     oauthRedirectPort,
+    oauthAutoLogin,
     allowInsecureHttp,
     allowPrivateHosts,
     allowDestructive,

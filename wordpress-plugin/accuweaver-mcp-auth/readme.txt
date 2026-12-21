@@ -15,6 +15,9 @@ Companion plugin for the WordPress MCP server's IndieAuth login. Requires the In
 * On WordPress logout, deletes the user's access tokens, refresh tokens and unused authorization codes issued to MCP clients. Other IndieAuth clients keep their tokens. A token counts as MCP when its client_id equals this plugin's client URL, or has the same path on any host (the client document echoes the request host), or is listed in the option. MCP clients are this plugin's client URL under every allowed host (home, site and option hosts) plus the option `accuweaver_mcp_client_ids` (comma list) and the filter `accuweaver_mcp_client_ids`.
 * Shows an admin notice and does nothing else while IndieAuth is inactive.
 
+* On the IndieAuth approval page, hides IndieAuth's "redirect URL does not match the domain of the client ID" warning and shows "Returns to the MCP server on this computer (127.0.0.1)." instead, only when the client_id is an MCP client and the redirect URI exactly matches one in the client document. It is a login_head stylesheet that restyles the notice (IndieAuth has no template filter). If IndieAuth changes its markup, the warning shows again. Every other client or redirect keeps the warning.
+== Follow-ups ==
+* Upstream: open a PR to https://github.com/indieweb/wordpress-indieauth so the "redirect URL does not match the domain of the client ID" warning (templates/indieauth-notices.php) is skipped when the redirect_uri is listed in the client's published metadata (redirect_uris of the client document). Then remove the redirect-note stylesheet from this plugin. Not opened yet.
 == Changelog ==
 
 = 0.1.0 =

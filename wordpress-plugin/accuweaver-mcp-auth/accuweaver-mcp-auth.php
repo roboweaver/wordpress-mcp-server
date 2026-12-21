@@ -109,6 +109,7 @@ function boot() {
 	add_filter( 'option_indieauth_expires_in', __NAMESPACE__ . '\clamp_lifetime' );
 	add_filter( 'indieauth_allowed_caps', __NAMESPACE__ . '\allowed_caps', 10, 2 );
 	add_action( 'wp_logout', __NAMESPACE__ . '\revoke_on_logout', 10, 1 );
+	add_action( 'login_head', __NAMESPACE__ . '\redirect_note_styles' );
 }
 add_action( 'plugins_loaded', __NAMESPACE__ . '\boot' );
 
@@ -166,6 +167,22 @@ function register_routes() {
  * @return \WP_REST_Response
  */
 function client_document() {
+	return new \WP_REST_Response(
+		build_client_document(),
+		200,
+		array(
+			'Content-Type'  => 'application/json',
+			'Cache-Control' => 'no-store',
+			'Vary'          => 'Host',
+		)
+	);
+}
+/**
+ * The client document data, after the accuweaver_mcp_client_document filter.
+ *
+ * @return array
+ */
+function build_client_document() {
 	$document = array(
 		'client_id'     => requested_client_url(),
 		'client_name'   => 'WordPress MCP server',
@@ -177,16 +194,7 @@ function client_document() {
 	 *
 	 * @param array $document Client document.
 	 */
-	$document = apply_filters( 'accuweaver_mcp_client_document', $document );
-	return new \WP_REST_Response(
-		$document,
-		200,
-		array(
-			'Content-Type'  => 'application/json',
-			'Cache-Control' => 'no-store',
-			'Vary'          => 'Host',
-		)
-	);
+	return apply_filters( 'accuweaver_mcp_client_document', $document );
 }
 
 /**
@@ -332,5 +340,78 @@ function revoke_on_logout( $user_id ) {
 				$store->destroy( $key );
 			}
 		}
+	}
+}
+
+/**
+ * Whether an approval request is for an MCP client and returns to a redirect URI its client document publishes.
+ * The redirect URI must match one published URI exactly.
+ *
+ * @param mixed $client_id    client_id of the request.
+ * @param mixed $redirect_uri redirect URI of the request.
+ * @return bool
+ */
+function is_published_redirect( $client_id, $redirect_uri ) {
+	if ( ! is_string( $redirect_uri ) || '' === $redirect_uri || ! is_mcp_client( $client_id ) ) {
+		return false;
+	}
+	$document = build_client_document();
+	$uris     = isset( $document['redirect_uris'] ) ? (array) $document['redirect_uris'] : array();
+	return in_array( $redirect_uri, $uris, true );
+}
+/**
+ * Escape a string for use inside a double-quoted CSS string.
+ *
+ * @param string $text Text.
+ * @return string
+ */
+function css_string( $text ) {
+	return preg_replace_callback(
+		'/[^A-Za-z0-9 .,()]/',
+		static function ( $m ) {
+			return '\\' . dechex( ord( $m[0] ) ) . ' ';
+		},
+		$text
+	);
+}
+/**
+ * CSS that replaces IndieAuth's "redirect URL does not match the client ID" warning with a neutral note. IndieAuth
+ * has no filter for that template, so the warning is restyled instead of removed. It only applies on the IndieAuth
+ * approval page, for an MCP client whose redirect URI the client document publishes. If IndieAuth changes its markup the
+ * selector stops matching and the original warning shows again.
+ *
+ * @param string $client_id    client_id of the request.
+ * @param string $redirect_uri redirect URI of the request.
+ * @return string CSS, or '' when the warning must stay.
+ */
+function redirect_note_css( $client_id, $redirect_uri ) {
+	if ( ! is_published_redirect( $client_id, $redirect_uri ) ) {
+		return '';
+	}
+	$host = wp_parse_url( $redirect_uri, PHP_URL_HOST );
+	$note = sprintf(
+		/* translators: %s: host name of the redirect URI, such as 127.0.0.1 */
+		__( 'Returns to the MCP server on this computer (%s).', 'accuweaver-mcp-auth' ),
+		is_string( $host ) ? $host : ''
+	);
+	return '.notices > p.notice.redirect > strong{display:none}'
+		. '.notices > p.notice.redirect{border-left-color:#72aee6}'
+		. '.notices > p.notice.redirect::after{content:"' . css_string( $note ) . '"}';
+}
+/**
+ * login_head callback: print the note CSS on the IndieAuth approval page only.
+ */
+function redirect_note_styles() {
+	// phpcs:disable WordPress.Security.NonceVerification
+	if ( ! isset( $_GET['action'], $_GET['client_id'], $_GET['redirect_to'] ) || 'indieauth' !== $_GET['action'] ) {
+		return;
+	}
+	$css = redirect_note_css(
+		esc_url_raw( wp_unslash( $_GET['client_id'] ) ),
+		wp_unslash( $_GET['redirect_to'] )
+	);
+	// phpcs:enable
+	if ( '' !== $css ) {
+		echo '<style id="accuweaver-mcp-redirect-note">' . $css . '</style>'; // phpcs:ignore WordPress.Security.EscapeOutput -- Built from fixed selectors and a CSS-escaped string.
 	}
 }

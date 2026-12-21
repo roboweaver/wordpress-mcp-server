@@ -1,0 +1,254 @@
+import { resolve } from "node:path";
+import type { WPConfig } from "./config.js";
+import type { StoredTokens, TokenStore } from "./token-store.js";
+import type { Endpoints } from "./discovery.js";
+import type { HttpPost } from "./oauth.js";
+import { PortBusyError } from "./oauth.js";
+import { LoginSkipped, runLogin as defaultRunLogin, systemOpenBrowser, type LoginDeps } from "./login.js";
+import { clearLoggedOut, defaultStateDir, isLoggedOut, readLastLaunch, writeLastLaunch } from "./login-state.js";
+/** After this long past access-token expiry an IndieAuth refresh token (about 300 s lifetime) is certainly dead. */
+export const STARTUP_REFRESH_GRACE_MS = 600_000;
+export const COOLDOWN_MS = 120_000;
+export const LAUNCH_WAIT_MS = 15_000;
+const EXPIRY_SKEW_MS = 60_000;
+export type TokenAssessment = "valid" | "refreshable" | "dead";
+/**
+ * Pure decision: does this token set need a new browser login?
+ * valid: access token usable. refreshable: a refresh may still work. dead: only a login helps.
+ */
+export function assessTokens(
+  tokens: StoredTokens | null,
+  now: number,
+  opts: { hasEndpointOverrides: boolean }
+): TokenAssessment {
+  if (!tokens) return "dead";
+  if (tokens.expiresAt === undefined || tokens.expiresAt - EXPIRY_SKEW_MS > now) return "valid";
+  if (!tokens.refreshToken) return "dead";
+  if (!opts.hasEndpointOverrides && now - tokens.expiresAt > STARTUP_REFRESH_GRACE_MS) return "dead";
+  return "refreshable";
+}
+/** Throws unless the URL is safe to hand to the OS opener: same origin as the site, https (http only if allowed). */
+export function validateOpenUrl(url: string, config: Pick<WPConfig, "siteUrl" | "allowInsecureHttp">): void {
+  // eslint-disable-next-line no-control-regex
+  if (/[\s\u0000-\u001f\u007f]/.test(url)) throw new Error("Refusing to open a URL with whitespace or control characters.");
+  let u: URL;
+  try {
+    u = new URL(url);
+  } catch {
+    throw new Error("Refusing to open an invalid URL.");
+  }
+  if (u.protocol !== "https:" && !(u.protocol === "http:" && config.allowInsecureHttp)) {
+    throw new Error("Refusing to open a URL that is not https.");
+  }
+  if (u.origin !== new URL(config.siteUrl).origin) throw new Error("Refusing to open a URL outside the WordPress site origin.");
+}
+/** Opens the URL with the macOS opener unless this looks like a remote (SSH) session. */
+export async function guiOpenBrowser(
+  url: string,
+  config: Pick<WPConfig, "siteUrl" | "allowInsecureHttp">,
+  env: Record<string, string | undefined> = process.env,
+  opener: (url: string) => Promise<void> = systemOpenBrowser
+): Promise<void> {
+  validateOpenUrl(url, config);
+  if (env.SSH_CONNECTION || env.SSH_CLIENT || env.SSH_TTY) throw new Error("No GUI available (SSH session).");
+  await opener(url);
+}
+export type AutoLoginStatus =
+  | "opened"
+  | "starting"
+  | "pending-elsewhere"
+  | "cooldown"
+  | "no-browser"
+  | "valid"
+  | "failed"
+  | "disabled"
+  | "logged-out";
+export interface AutoLoginResult {
+  status: AutoLoginStatus;
+  /** Text for the tool reply on the statuses that mean "a login is pending". Never contains a URL. */
+  message?: string;
+}
+export const PENDING_STATUSES: readonly AutoLoginStatus[] = ["opened", "starting", "pending-elsewhere", "cooldown", "no-browser", "valid"];
+function loginCommand(): string {
+  const script = process.argv[1] ? resolve(process.argv[1]) : "<path>/build/index.js";
+  return `node ${script} login`;
+}
+function messageFor(status: AutoLoginStatus): string | undefined {
+  switch (status) {
+    case "opened":
+    case "starting":
+      return "A WordPress login page was opened in your browser. Approve it, then retry this request.";
+    case "pending-elsewhere":
+      return "Another WordPress login is already in progress (started by another session). Approve it, then retry this request.";
+    case "cooldown":
+      return `A WordPress login was started a moment ago. Approve it and retry this request, or run: ${loginCommand()}`;
+    case "no-browser":
+      return `A WordPress login is waiting, but no browser could be opened from this session. Run in a terminal: ${loginCommand()}`;
+    case "valid":
+      return "You are logged in to WordPress now. Retry this request.";
+    default:
+      return undefined;
+  }
+}
+export interface AutoLoginDeps {
+  config: WPConfig;
+  store: TokenStore;
+  runLogin?: typeof defaultRunLogin;
+  openBrowser?: (url: string) => Promise<void>;
+  discover?: (config: WPConfig) => Promise<Endpoints>;
+  http?: HttpPost;
+  /** Directory for the cooldown and logged-out markers. */
+  stateDir?: string;
+  cooldownMs?: number;
+  launchWaitMs?: number;
+  listenerTimeoutMs?: number;
+  log?: (line: string) => void;
+  platform?: string;
+  env?: Record<string, string | undefined>;
+  now?: () => number;
+  /** Fallback used only when the browser could not be opened during a tool call. Must bound its own duration. */
+  elicit?: (url: string) => Promise<void>;
+}
+class Skip extends LoginSkipped {
+  constructor(readonly reason: "cooldown" | "valid") {
+    super(`Login skipped: ${reason}`);
+  }
+}
+export class AutoLoginManager {
+  private readonly stateDir: string;
+  private readonly cooldownMs: number;
+  private readonly launchWaitMs: number;
+  private readonly log: (line: string) => void;
+  private readonly now: () => number;
+  private lastAttemptAt: number | null = null;
+  private pending: { status: AutoLoginStatus } | null = null;
+  private abort: AbortController | null = null;
+  constructor(private readonly deps: AutoLoginDeps) {
+    this.stateDir = deps.stateDir ?? defaultStateDir();
+    this.cooldownMs = deps.cooldownMs ?? COOLDOWN_MS;
+    this.launchWaitMs = deps.launchWaitMs ?? LAUNCH_WAIT_MS;
+    this.log = deps.log ?? ((l) => console.error(l));
+    this.now = deps.now ?? Date.now;
+  }
+  private get hasEndpointOverrides(): boolean {
+    const c = this.deps.config;
+    return !!(c.oauthAuthorizeUrl || c.oauthTokenUrl || c.oauthRevocationUrl);
+  }
+  private result(status: AutoLoginStatus): AutoLoginResult {
+    return { status, message: messageFor(status) };
+  }
+  private async loadTokens(): Promise<StoredTokens | null> {
+    try {
+      return await this.deps.store.load();
+    } catch {
+      return null;
+    }
+  }
+  /** Gates shared by both triggers. Returns a result when auto login must not run. */
+  private async gate(): Promise<AutoLoginResult | null> {
+    const { config } = this.deps;
+    if (!config.oauthAutoLogin || config.authMethod !== "oauth") return { status: "disabled" };
+    if ((this.deps.platform ?? process.platform) !== "darwin") return { status: "disabled" };
+    if (await isLoggedOut(config.siteUrl, this.stateDir)) return { status: "logged-out" };
+    return null;
+  }
+  /**
+   * Startup trigger (Reconnect). Reads only the local store: no network and no discovery unless a login is launched.
+   * Returns null when no login is needed.
+   */
+  async onStartup(): Promise<AutoLoginResult | null> {
+    const blocked = await this.gate();
+    if (blocked) return blocked;
+    const tokens = await this.loadTokens();
+    if (assessTokens(tokens, this.now(), { hasEndpointOverrides: this.hasEndpointOverrides }) !== "dead") return null;
+    return this.requestLogin("startup");
+  }
+  /** Starts a login in the background and waits only for the launch decision (capped at launchWaitMs). */
+  async requestLogin(reason: "startup" | "tool"): Promise<AutoLoginResult> {
+    const blocked = await this.gate();
+    if (blocked) return blocked;
+    if (this.pending) return this.result(this.pending.status);
+    const now = this.now();
+    if (this.lastAttemptAt !== null && now - this.lastAttemptAt < this.cooldownMs) return this.result("cooldown");
+    this.lastAttemptAt = now;
+    const trigger = await this.loadTokens();
+    return this.launch(reason, trigger?.accessToken);
+  }
+  cancel(): void {
+    this.abort?.abort();
+  }
+  private launch(reason: "startup" | "tool", triggerAccessToken: string | undefined): Promise<AutoLoginResult> {
+    const { config, store } = this.deps;
+    const ac = new AbortController();
+    this.abort = ac;
+    const attempt: { status: AutoLoginStatus } = { status: "starting" };
+    this.pending = attempt;
+    let settleLaunch!: (s: AutoLoginStatus) => void;
+    const launched = new Promise<AutoLoginStatus>((r) => { settleLaunch = r; });
+    const decide = (s: AutoLoginStatus) => {
+      if (attempt.status === "starting") attempt.status = s;
+      settleLaunch(s);
+    };
+    const open = this.deps.openBrowser ?? ((url: string) => guiOpenBrowser(url, config, this.deps.env ?? process.env));
+    const loginDeps: LoginDeps = {
+      log: this.log,
+      env: this.deps.env ?? process.env,
+      noBrowser: false,
+      http: this.deps.http,
+      discover: this.deps.discover,
+      timeoutMs: this.deps.listenerTimeoutMs,
+      signal: ac.signal,
+      beforeLaunch: async () => {
+        // Runs while this process holds the loopback port, so the checks and the marker write cannot race.
+        const current = await this.loadTokens();
+        if (
+          current && current.accessToken !== triggerAccessToken &&
+          assessTokens(current, this.now(), { hasEndpointOverrides: this.hasEndpointOverrides }) === "valid"
+        ) {
+          throw new Skip("valid");
+        }
+        const last = await readLastLaunch(config.siteUrl, this.stateDir);
+        if (last !== null && this.now() - last < this.cooldownMs) throw new Skip("cooldown");
+        await writeLastLaunch(config.siteUrl, this.now(), this.stateDir);
+      },
+      openBrowser: async (url) => {
+        try {
+          await open(url);
+          decide("opened");
+        } catch {
+          decide("no-browser");
+          this.log("Could not open a browser automatically; open the login URL above manually or run the login command.");
+          if (reason === "tool" && this.deps.elicit) await this.deps.elicit(url).catch(() => undefined);
+        }
+      },
+      onLoggedIn: () => clearLoggedOut(config.siteUrl, this.stateDir),
+    };
+    (this.deps.runLogin ?? defaultRunLogin)({ config, store, deps: loginDeps }).then(
+      () => decide("opened"),
+      (e: unknown) => {
+        // Nothing was launched here, so this attempt must not extend the cooldown.
+        if (e instanceof PortBusyError) {
+          this.lastAttemptAt = null;
+          decide("pending-elsewhere");
+        } else if (e instanceof Skip) {
+          this.lastAttemptAt = null;
+          decide(e.reason === "cooldown" ? "cooldown" : "valid");
+        } else {
+          decide("failed");
+          if (!(e instanceof Error && e.message === "Login cancelled.")) {
+            this.log(`Automatic WordPress login did not complete: ${e instanceof Error ? e.message : "unknown error"}`);
+          }
+        }
+      }
+    ).finally(() => {
+      if (this.pending === attempt) this.pending = null;
+      if (this.abort === ac) this.abort = null;
+    });
+    let timer: NodeJS.Timeout | undefined;
+    const capped = new Promise<AutoLoginStatus>((r) => { timer = setTimeout(() => r("starting"), this.launchWaitMs); });
+    return Promise.race([launched, capped]).then((s) => {
+      clearTimeout(timer);
+      return this.result(s);
+    });
+  }
+}

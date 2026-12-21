@@ -6,6 +6,7 @@ import type { WPConfig } from "./config.js";
 import type { StoredTokens, TokenStore } from "./token-store.js";
 import { refreshTokens as defaultRefresh, EndpointError, type TokenResult } from "./oauth.js";
 import { discoverEndpoints, type Endpoints } from "./discovery.js";
+import { PENDING_STATUSES, type AutoLoginManager } from "./auto-login.js";
 
 export interface AuthProvider {
   /** Authorization header value for the next request. May throw LoginRequiredError. */
@@ -18,10 +19,48 @@ export interface AuthProvider {
 }
 
 export class LoginRequiredError extends Error {
-  constructor() {
+  constructor(message?: string) {
     const script = process.argv[1] ? resolve(process.argv[1]) : "<path>/build/index.js";
-    super(`Not logged in to WordPress, or the login expired. Run: node ${script} login`);
+    super(message ?? `Not logged in to WordPress, or the login expired. Run: node ${script} login`);
     this.name = "LoginRequiredError";
+  }
+}
+/** A login was started (or is already running); the message tells the user what to do. Never contains a URL. */
+export class LoginPendingError extends LoginRequiredError {
+  constructor(message: string) {
+    super(message);
+    this.name = "LoginPendingError";
+  }
+}
+/**
+ * Decorates an AuthProvider: when it needs a login, asks the manager to start one in the browser and
+ * replies "pending" instead of the plain login-required error. The inner provider is consulted on every call,
+ * so tokens stored by a finished login are picked up without recreating anything.
+ */
+export class AutoLoginProvider implements AuthProvider {
+  constructor(
+    private readonly inner: AuthProvider,
+    private readonly manager: Pick<AutoLoginManager, "requestLogin">
+  ) {}
+  private async handle(e: unknown): Promise<never> {
+    if (!(e instanceof LoginRequiredError) || e instanceof LoginPendingError) throw e;
+    const r = await this.manager.requestLogin("tool").catch(() => null);
+    if (r && PENDING_STATUSES.includes(r.status) && r.message) throw new LoginPendingError(r.message);
+    throw e;
+  }
+  async getAuthHeader(): Promise<string> {
+    try {
+      return await this.inner.getAuthHeader();
+    } catch (e) {
+      return this.handle(e);
+    }
+  }
+  async onUnauthorized(rejectedHeader: string): Promise<string | null> {
+    try {
+      return await this.inner.onUnauthorized(rejectedHeader);
+    } catch (e) {
+      return this.handle(e);
+    }
   }
 }
 

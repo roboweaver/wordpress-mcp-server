@@ -14,7 +14,7 @@ namespace {
 	function add_filter() {}
 	function register_activation_hook() {}
 	function rest_url( $p = '' ) { return 'https://example.com/wp-json/' . $p; }
-	function wp_parse_url( $u ) { return parse_url( $u ); }
+	function wp_parse_url( $u, $c = -1 ) { return parse_url( $u, $c ); }
 	function untrailingslashit( $s ) { return rtrim( $s, '/' ); }
 	function home_url( $p = '' ) { return 'https://example.com/'; }
 	function site_url( $p = '' ) { return $GLOBALS['site'] ?? 'https://example.com'; }
@@ -23,6 +23,7 @@ namespace {
 	function get_option( $k, $d = false ) { return $GLOBALS['opts'][ $k ] ?? $d; }
 	function apply_filters( $t, $v ) { return $v; }
 	function __( $s ) { return $s; }
+	function esc_url_raw( $s ) { return $s; }
 }
 namespace {
 	class WP_REST_Response {
@@ -121,5 +122,18 @@ namespace {
 	check( 'revokes refresh and code too', in_array( '_indieauth_refresh_a', $d, true ) && in_array( '_indieauth_code_b', $d, true ) );
 	check( 'keeps other client token', ! in_array( '_indieauth_token_c', $d, true ) );
 	check( 'keeps different path', ! in_array( '_indieauth_token_d', $d, true ) );
+	// Redirect warning note.
+	$redir = 'http://127.0.0.1:53682/callback';
+	check( 'note: MCP client + published redirect', M\is_published_redirect( $mcp, $redir ) );
+	check( 'note: trailing-slash client id', M\is_published_redirect( $mcp . '/', $redir ) );
+	check( 'note: other redirect port is not published', ! M\is_published_redirect( $mcp, 'http://127.0.0.1:1/callback' ) );
+	check( 'note: other redirect path is not published', ! M\is_published_redirect( $mcp, 'http://127.0.0.1:53682/callback/x' ) );
+	check( 'note: other redirect host is not published', ! M\is_published_redirect( $mcp, 'http://evil.example.org:53682/callback' ) );
+	check( 'note: other client keeps warning', ! M\is_published_redirect( 'https://micropub.example.org/', $redir ) );
+	check( 'note: empty or non-string redirect keeps warning', ! M\is_published_redirect( $mcp, '' ) && ! M\is_published_redirect( $mcp, null ) && ! M\is_published_redirect( $mcp, array( $redir ) ) );
+	$css = M\redirect_note_css( $mcp, $redir );
+	check( 'note css shows neutral note', false !== strpos( $css, 'Returns to the MCP server on this computer (127.0.0.1).' ) && false !== strpos( $css, 'display:none' ) );
+	check( 'note css empty for non-match', '' === M\redirect_note_css( $mcp, 'http://evil.example.org/' ) );
+	check( 'css_string escapes quotes, backslashes and tags', false === strpbrk( M\css_string( '"</style>\\' ), '"<>/' ) );
 	exit( $fail ? 1 : 0 );
 }
