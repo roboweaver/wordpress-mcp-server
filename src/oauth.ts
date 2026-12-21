@@ -177,6 +177,15 @@ export interface LoopbackOptions {
   /** Called once the listener is bound, e.g. to open the browser. */
   onListening?: () => void | Promise<void>;
   timeoutMs?: number;
+  /** Aborting closes the listener and rejects with "Login cancelled.". */
+  signal?: AbortSignal;
+}
+/** The loopback port is already bound (another login may be in progress). */
+export class PortBusyError extends Error {
+  constructor(port: number) {
+    super(`Port ${port} is busy: another login may be in progress or the port is in use.`);
+    this.name = "PortBusyError";
+  }
 }
 
 const PAGE = "<!doctype html><meta charset=utf-8><title>WordPress MCP</title><p>You can close this tab and return to the terminal.</p>";
@@ -191,6 +200,10 @@ function safeEqual(a: string, b: string): boolean {
 export function runLoopbackLogin(opts: LoopbackOptions): Promise<string> {
   const timeoutMs = opts.timeoutMs ?? 5 * 60 * 1000;
   return new Promise<string>((resolve, reject) => {
+    if (opts.signal?.aborted) {
+      reject(new Error("Login cancelled."));
+      return;
+    }
     let settled = false;
     let timer: NodeJS.Timeout | undefined;
     const server = http.createServer((req, res) => {
@@ -216,14 +229,17 @@ export function runLoopbackLogin(opts: LoopbackOptions): Promise<string> {
       if (settled) return;
       settled = true;
       if (timer) clearTimeout(timer);
+      opts.signal?.removeEventListener("abort", onAbort);
       server.close();
       server.closeAllConnections?.();
       if (err) reject(err);
       else resolve(code as string);
     }
+    const onAbort = () => finish(new Error("Login cancelled."));
+    opts.signal?.addEventListener("abort", onAbort, { once: true });
     server.on("error", (e: NodeJS.ErrnoException) => {
       if (e.code === "EADDRINUSE") {
-        finish(new Error(`Port ${opts.port} is busy: another login may be in progress or the port is in use.`));
+        finish(new PortBusyError(opts.port));
       } else {
         finish(new Error("Could not start the local login listener."));
       }

@@ -195,3 +195,20 @@ describe("loadConfig - OAuth", () => {
     expect(message).not.toMatch(/super-secret-value/);
   });
 });
+describe("loadConfig - oauthAutoLogin", () => {
+  const base = { WP_SITE_URL: "https://example.com", WP_OAUTH_CLIENT_ID: "https://example.com/c" };
+  it("defaults to true", () => {
+    expect(loadConfig(base).oauthAutoLogin).toBe(true);
+  });
+  it("only 'false' (any case) disables it", () => {
+    expect(loadConfig({ ...base, WP_OAUTH_AUTO_LOGIN: "false" }).oauthAutoLogin).toBe(false);
+    expect(loadConfig({ ...base, WP_OAUTH_AUTO_LOGIN: "FALSE" }).oauthAutoLogin).toBe(false);
+    expect(loadConfig({ ...base, WP_OAUTH_AUTO_LOGIN: "true" }).oauthAutoLogin).toBe(true);
+    expect(loadConfig({ ...base, WP_OAUTH_AUTO_LOGIN: "0" }).oauthAutoLogin).toBe(true);
+  });
+  it("reads the file key as boolean or string", () => {
+    expect(loadConfig({ ...base, WP_MCP_CONFIG: writeTempJson({ oauthAutoLogin: false }) }).oauthAutoLogin).toBe(false);
+    expect(loadConfig({ ...base, WP_MCP_CONFIG: writeTempJson({ oauthAutoLogin: "false" }) }).oauthAutoLogin).toBe(false);
+    expect(loadConfig({ ...base, WP_OAUTH_AUTO_LOGIN: "false", WP_MCP_CONFIG: writeTempJson({ oauthAutoLogin: true }) }).oauthAutoLogin).toBe(true);
+  });
+});

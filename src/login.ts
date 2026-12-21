@@ -18,6 +18,19 @@ export interface LoginDeps {
   /** Endpoint resolution; defaults to overrides then discovery. */
   discover?: (config: WPConfig) => Promise<Endpoints>;
   timeoutMs?: number;
+  /** Aborting cancels a pending login and releases the loopback port. */
+  signal?: AbortSignal;
+  /** Awaited first in onListening (port already bound). Throw LoginSkipped to abort before any browser opens. */
+  beforeLaunch?: () => Promise<void>;
+  /** Called after the tokens were saved successfully. */
+  onLoggedIn?: () => Promise<void>;
+}
+/** Thrown from beforeLaunch to abandon a login on purpose. */
+export class LoginSkipped extends Error {
+  constructor(message = "Login skipped.") {
+    super(message);
+    this.name = "LoginSkipped";
+  }
 }
 
 export async function runLogin({ config, store, deps }: { config: WPConfig; store: TokenStore; deps: LoginDeps }): Promise<void> {
@@ -41,7 +54,9 @@ export async function runLogin({ config, store, deps }: { config: WPConfig; stor
     port: config.oauthRedirectPort,
     state,
     timeoutMs: deps.timeoutMs,
+    signal: deps.signal,
     onListening: async () => {
+      await deps.beforeLaunch?.();
       deps.log("Open this URL to log in to WordPress:");
       deps.log(authorizeUrl);
       if (!deps.noBrowser) {
@@ -64,6 +79,7 @@ export async function runLogin({ config, store, deps }: { config: WPConfig; stor
     await revokeIssued(config, endpoints, clientSecret, tokens, deps.http);
     throw new Error("Logged in, but the tokens could not be saved to the secure store; they were revoked. Try logging in again.");
   }
+  await deps.onLoggedIn?.().catch(() => undefined);
   deps.log(`Logged in to ${config.siteUrl}`);
 }
 
@@ -93,6 +109,8 @@ export interface LogoutDeps {
   log: (line: string) => void;
   http?: HttpPost;
   discover?: (config: WPConfig) => Promise<Endpoints>;
+  /** Called first, before anything is revoked or cleared. */
+  onLoggedOut?: () => Promise<void>;
 }
 
 /**
@@ -104,6 +122,7 @@ export async function runLogout({ config, store, deps }: { config: WPConfig; sto
   if (config.authMethod !== "oauth") {
     throw new Error("Logout applies to WP_AUTH_METHOD=oauth only.");
   }
+  await deps.onLoggedOut?.();
   const tokens = await store.load();
   if (!tokens) {
     deps.log(`No stored login for ${config.siteUrl}; nothing to revoke.`);

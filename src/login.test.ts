@@ -4,7 +4,7 @@ import net from "node:net";
 import type { AddressInfo } from "node:net";
 import type { WPConfig } from "./config.js";
 import type { HttpPost } from "./oauth.js";
-import { runLogin, runLogout, type LoginDeps } from "./login.js";
+import { runLogin, runLogout, LoginSkipped, type LoginDeps } from "./login.js";
 import { MemoryTokenStore } from "./token-store.js";
 
 const SECRET = "client-secret-ABC";
@@ -31,7 +31,7 @@ async function setup(tokenStatus = 200) {
   const port = await freePort();
   const config = {
     siteUrl: origin, authMethod: "oauth", oauthClientId: "cid", oauthAuthorizeUrl: `${origin}/oauth/authorize/`,
-    oauthTokenUrl: `${origin}/oauth/token/`, oauthRevocationUrl: `${origin}/oauth/revoke/`, oauthScope: "read create", oauthRedirectPort: port, allowInsecureHttp: true, allowPrivateHosts: true, allowDestructive: false,
+    oauthTokenUrl: `${origin}/oauth/token/`, oauthRevocationUrl: `${origin}/oauth/revoke/`, oauthScope: "read create", oauthRedirectPort: port, oauthAutoLogin: true, allowInsecureHttp: true, allowPrivateHosts: true, allowDestructive: false,
   } as WPConfig;
   const out: string[] = [];
   let opened = 0;
@@ -151,7 +151,7 @@ describe("runLogout", () => {
   const cfg = {
     siteUrl: "https://example.com", authMethod: "oauth", oauthClientId: "https://example.com/client",
     oauthAuthorizeUrl: "https://example.com/a", oauthTokenUrl: "https://example.com/t", oauthRevocationUrl: "https://example.com/r",
-    oauthScope: "read", oauthRedirectPort: 53682, allowInsecureHttp: false, allowPrivateHosts: true, allowDestructive: false,
+    oauthScope: "read", oauthRedirectPort: 53682, oauthAutoLogin: true, allowInsecureHttp: false, allowPrivateHosts: true, allowDestructive: false,
   } as WPConfig;
   it("revokes refresh then access token, then clears, printing no tokens", async () => {
     const store = new MemoryTokenStore();
@@ -209,5 +209,66 @@ describe("runLogout", () => {
     const f = fakeHttp();
     expect(await runLogout({ config: cfg, store, deps: { log: () => {}, http: f.http } })).toBe(true);
     expect(f.calls.length).toBe(0);
+  });
+});
+describe("login hooks", () => {
+  async function portFree(port: number): Promise<boolean> {
+    return new Promise((resolve) => {
+      const p = net.createServer();
+      p.once("error", () => resolve(false));
+      p.listen(port, "127.0.0.1", () => p.close(() => resolve(true)));
+    });
+  }
+  it("beforeLaunch throwing LoginSkipped opens no browser and releases the port", async () => {
+    const s = await setup();
+    s.deps.beforeLaunch = async () => { throw new LoginSkipped("already logged in"); };
+    const err = await runLogin({ config: s.config, store: new MemoryTokenStore(), deps: s.deps }).catch((e) => e as Error);
+    expect(err).toBeInstanceOf(LoginSkipped);
+    expect(s.opened()).toBe(0);
+    expect(s.out.join("\n")).not.toContain("http");
+    expect(await portFree(s.port)).toBe(true);
+  });
+  it("onLoggedIn runs after a successful save only", async () => {
+    const s = await setup();
+    const store = new MemoryTokenStore();
+    let saw: unknown = "unset";
+    s.deps.onLoggedIn = async () => { saw = store.tokens?.accessToken; };
+    await runLogin({ config: s.config, store, deps: s.deps });
+    expect(saw).toBe("AT-1");
+    const f = await setup();
+    let called = false;
+    f.deps.onLoggedIn = async () => { called = true; };
+    const bad = new MemoryTokenStore();
+    bad.save = async () => { throw new Error("locked"); };
+    await runLogin({ config: f.config, store: bad, deps: f.deps }).catch(() => undefined);
+    expect(called).toBe(false);
+  });
+  it("the abort signal cancels a pending login and frees the port", async () => {
+    const s = await setup();
+    s.deps.noBrowser = true;
+    const ac = new AbortController();
+    s.deps.signal = ac.signal;
+    const p = runLogin({ config: s.config, store: new MemoryTokenStore(), deps: s.deps });
+    await new Promise((r) => setTimeout(r, 100));
+    ac.abort();
+    await expect(p).rejects.toThrow("Login cancelled.");
+    expect(await portFree(s.port)).toBe(true);
+  });
+  it("onLoggedOut runs before revocation", async () => {
+    const store = new MemoryTokenStore();
+    store.tokens = { accessToken: "AT", refreshToken: "RT" };
+    const order: string[] = [];
+    const http: HttpPost = async () => { order.push("revoke"); return { status: 200, data: {} }; };
+    await runLogout({
+      config: {
+        siteUrl: "https://example.com", authMethod: "oauth", oauthClientId: "https://example.com/c",
+        oauthRevocationUrl: "https://example.com/r", oauthTokenUrl: "https://example.com/t", oauthAuthorizeUrl: "https://example.com/a",
+        oauthScope: "read", oauthRedirectPort: 53682, oauthAutoLogin: true, allowInsecureHttp: false, allowPrivateHosts: true, allowDestructive: false,
+      },
+      store,
+      deps: { log: () => {}, http, onLoggedOut: async () => { order.push("loggedOut"); } },
+    });
+    expect(order[0]).toBe("loggedOut");
+    expect(order).toContain("revoke");
   });
 });

@@ -1,0 +1,329 @@
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
+import net from "node:net";
+import type { AddressInfo } from "node:net";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { WPConfig } from "./config.js";
+import type { HttpPost } from "./oauth.js";
+import { MemoryTokenStore, type StoredTokens } from "./token-store.js";
+import { markLoggedOut, isLoggedOut } from "./login-state.js";
+import {
+  AutoLoginManager, assessTokens, guiOpenBrowser, validateOpenUrl, PENDING_STATUSES, STARTUP_REFRESH_GRACE_MS,
+  type AutoLoginDeps,
+} from "./auto-login.js";
+const NOW = 10_000_000_000;
+let siteCounter = 0;
+async function freePort(): Promise<number> {
+  return new Promise((resolve) => {
+    const s = net.createServer().listen(0, "127.0.0.1", () => { const p = (s.address() as AddressInfo).port; s.close(() => resolve(p)); });
+  });
+}
+async function portFree(port: number): Promise<boolean> {
+  return new Promise((resolve) => {
+    const p = net.createServer();
+    p.once("error", () => resolve(false));
+    p.listen(port, "127.0.0.1", () => p.close(() => resolve(true)));
+  });
+}
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+let dir: string;
+let managers: AutoLoginManager[];
+beforeEach(() => { dir = mkdtempSync(join(tmpdir(), "wp-autologin-")); managers = []; });
+afterEach(async () => { for (const m of managers) m.cancel(); await sleep(30); rmSync(dir, { recursive: true, force: true }); });
+async function setup(over: Partial<WPConfig> = {}) {
+  const port = await freePort();
+  const SITE = `http://127.0.0.1:${9000 + siteCounter++}`;
+  const config = {
+    siteUrl: SITE, authMethod: "oauth", oauthClientId: "cid", oauthScope: "read", oauthRedirectPort: port,
+    oauthAutoLogin: true, allowInsecureHttp: true, allowPrivateHosts: true, allowDestructive: false, ...over,
+  } as WPConfig;
+  const store = new MemoryTokenStore();
+  const opened: string[] = [];
+  const logs: string[] = [];
+  const discovered = { n: 0 };
+  const base = (): AutoLoginDeps => ({
+    config, store, stateDir: dir, platform: "darwin", env: {}, now: () => NOW, log: (l) => logs.push(l),
+    openBrowser: async (url) => { opened.push(url); },
+    discover: async () => { discovered.n++; return { authorize: `${SITE}/oauth/authorize/`, token: `${SITE}/oauth/token/` }; },
+    http: (async () => ({ status: 200, data: { access_token: "AT-NEW", token_type: "Bearer", expires_in: 3600 } })) as HttpPost,
+  });
+  const make = (extra: Partial<AutoLoginDeps> = {}) => {
+    const m = new AutoLoginManager({ ...base(), ...extra });
+    managers.push(m);
+    return m;
+  };
+  return { port, config, store, opened, logs, discovered, make };
+}
+describe("assessTokens", () => {
+  const o = { hasEndpointOverrides: false };
+  const t = (p: Partial<StoredTokens>): StoredTokens => ({ accessToken: "a", ...p });
+  it("missing tokens are dead", () => expect(assessTokens(null, NOW, o)).toBe("dead"));
+  it("a fresh access token is valid", () => expect(assessTokens(t({ expiresAt: NOW + 3_600_000 }), NOW, o)).toBe("valid"));
+  it("a token with no expiry is valid", () => expect(assessTokens(t({}), NOW, o)).toBe("valid"));
+  it("expired without a refresh token is dead", () => expect(assessTokens(t({ expiresAt: NOW - 1000 }), NOW, o)).toBe("dead"));
+  it("expired under the grace period with a refresh token is refreshable", () => {
+    expect(assessTokens(t({ expiresAt: NOW - 1000, refreshToken: "r" }), NOW, o)).toBe("refreshable");
+    expect(assessTokens(t({ expiresAt: NOW - STARTUP_REFRESH_GRACE_MS + 1000, refreshToken: "r" }), NOW, o)).toBe("refreshable");
+  });
+  it("expired over the grace period with a refresh token is dead on default discovery", () => {
+    expect(assessTokens(t({ expiresAt: NOW - STARTUP_REFRESH_GRACE_MS - 1000, refreshToken: "r" }), NOW, o)).toBe("dead");
+  });
+  it("with endpoint overrides it does not guess", () => {
+    expect(assessTokens(t({ expiresAt: NOW - STARTUP_REFRESH_GRACE_MS - 1000, refreshToken: "r" }), NOW, { hasEndpointOverrides: true })).toBe("refreshable");
+  });
+});
+describe("validateOpenUrl and guiOpenBrowser", () => {
+  const cfg = { siteUrl: "https://example.com", allowInsecureHttp: false };
+  it("accepts a same-origin https URL", () => {
+    expect(() => validateOpenUrl("https://example.com/oauth/authorize/?a=1", cfg)).not.toThrow();
+  });
+  it("rejects other origins, non-https, options, whitespace and garbage", () => {
+    for (const u of ["https://evil.example.net/x", "http://example.com/x", "-a /bin/sh", "file:///etc/passwd", "https://example.com/x y", "https://example.com/x\n", "nope"]) {
+      expect(() => validateOpenUrl(u, cfg), u).toThrow();
+    }
+  });
+  it("allows http only when insecure http is enabled", () => {
+    expect(() => validateOpenUrl("http://example.com/x", { siteUrl: "http://example.com", allowInsecureHttp: true })).not.toThrow();
+  });
+  it("calls the opener once for a valid URL", async () => {
+    const opener = vi.fn(async () => undefined);
+    await guiOpenBrowser("https://example.com/a", cfg, {}, opener);
+    expect(opener).toHaveBeenCalledTimes(1);
+  });
+  it("does not open in an SSH session or for an invalid URL", async () => {
+    const opener = vi.fn(async () => undefined);
+    for (const k of ["SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY"]) {
+      await expect(guiOpenBrowser("https://example.com/a", cfg, { [k]: "1" }, opener)).rejects.toThrow();
+    }
+    await expect(guiOpenBrowser("https://evil.example.net/a", cfg, {}, opener)).rejects.toThrow();
+    expect(opener).not.toHaveBeenCalled();
+  });
+});
+describe("AutoLoginManager.onStartup trigger matrix", () => {
+  it("missing tokens start a login", async () => {
+    const s = await setup();
+    const r = await s.make().onStartup();
+    expect(r?.status).toBe("opened");
+    expect(s.opened).toHaveLength(1);
+  });
+  it("expired with no refresh token starts a login", async () => {
+    const s = await setup();
+    s.store.tokens = { accessToken: "a", expiresAt: NOW - 1000 };
+    expect((await s.make().onStartup())?.status).toBe("opened");
+  });
+  it("expired over 10 minutes with a refresh token starts a login on default discovery", async () => {
+    const s = await setup();
+    s.store.tokens = { accessToken: "a", refreshToken: "r", expiresAt: NOW - STARTUP_REFRESH_GRACE_MS - 1000 };
+    expect((await s.make().onStartup())?.status).toBe("opened");
+  });
+  it("makes no network call, no discovery call and opens nothing when no login is needed", async () => {
+    const s = await setup();
+    const http = vi.fn();
+    const cases: StoredTokens[] = [
+      { accessToken: "a", expiresAt: NOW + 3_600_000 },
+      { accessToken: "a", refreshToken: "r", expiresAt: NOW - 1000 },
+    ];
+    for (const t of cases) {
+      s.store.tokens = t;
+      expect(await s.make({ http: http as unknown as HttpPost }).onStartup()).toBeNull();
+    }
+    expect(s.discovered.n).toBe(0);
+    expect(http).not.toHaveBeenCalled();
+    expect(s.opened).toHaveLength(0);
+  });
+  it("does not guess with endpoint overrides", async () => {
+    const s = await setup({ oauthTokenUrl: "http://127.0.0.1:9000/oauth/token/" });
+    s.store.tokens = { accessToken: "a", refreshToken: "r", expiresAt: NOW - STARTUP_REFRESH_GRACE_MS - 1000 };
+    expect(await s.make().onStartup()).toBeNull();
+    expect(s.opened).toHaveLength(0);
+  });
+});
+describe("AutoLoginManager.requestLogin", () => {
+  it("two managers on one port open exactly one browser; the loser reports pending-elsewhere", async () => {
+    const s = await setup();
+    const a = s.make();
+    const b = s.make();
+    const ra = await a.requestLogin("tool");
+    const rb = await b.requestLogin("tool");
+    expect(ra.status).toBe("opened");
+    expect(rb.status).toBe("pending-elsewhere");
+    expect(s.opened).toHaveLength(1);
+  });
+  it("opens only once when two managers race concurrently", async () => {
+    const s = await setup();
+    const [r1, r2] = await Promise.all([s.make().requestLogin("tool"), s.make().requestLogin("tool")]);
+    expect([r1.status, r2.status].sort()).toEqual(["opened", "pending-elsewhere"]);
+    expect(s.opened).toHaveLength(1);
+  });
+  it("a second request while the login is pending opens no second browser", async () => {
+    const s = await setup();
+    const m = s.make();
+    await m.requestLogin("tool");
+    expect((await m.requestLogin("tool")).status).toBe("opened");
+    expect(s.opened).toHaveLength(1);
+  });
+  it("respects the in-process cooldown and allows a new login after it", async () => {
+    const s = await setup();
+    let now = NOW;
+    const m = s.make({ now: () => now });
+    await m.requestLogin("tool");
+    m.cancel();
+    await sleep(50);
+    now += 60_000;
+    expect((await m.requestLogin("tool")).status).toBe("cooldown");
+    expect(s.opened).toHaveLength(1);
+    now += 61_000;
+    expect((await m.requestLogin("tool")).status).toBe("opened");
+    expect(s.opened).toHaveLength(2);
+  });
+  it("respects the cooldown marker written by another manager, then allows a login after it", async () => {
+    const s = await setup();
+    let now = NOW;
+    const a = s.make({ now: () => now });
+    await a.requestLogin("tool");
+    a.cancel();
+    await sleep(50);
+    const b = s.make({ now: () => now });
+    now += 30_000;
+    expect((await b.requestLogin("tool")).status).toBe("cooldown");
+    expect(s.opened).toHaveLength(1);
+    expect(await portFree(s.port)).toBe(true);
+    now += 100_000;
+    expect((await b.requestLogin("tool")).status).toBe("opened");
+    expect(s.opened).toHaveLength(2);
+  });
+  it("returns within launchWait when the user never approves, and a later approval stores tokens", async () => {
+    const s = await setup();
+    const m = s.make({ launchWaitMs: 5000 });
+    const t0 = Date.now();
+    const r = await m.requestLogin("tool");
+    expect(Date.now() - t0).toBeLessThan(2000);
+    expect(r.status).toBe("opened");
+    const state = new URL(s.opened[0]).searchParams.get("state");
+    await fetch(`http://127.0.0.1:${s.port}/callback?code=thecode&state=${state}`);
+    await vi.waitFor(() => expect(s.store.tokens?.accessToken).toBe("AT-NEW"));
+  });
+  it("caps the wait at launchWait when the launch is slow", async () => {
+    const s = await setup();
+    const m = s.make({ launchWaitMs: 100, discover: () => new Promise(() => undefined) });
+    const t0 = Date.now();
+    const r = await m.requestLogin("tool");
+    expect(Date.now() - t0).toBeLessThan(2000);
+    expect(r.status).toBe("starting");
+    expect(PENDING_STATUSES).toContain(r.status);
+  });
+  it("reports valid and opens nothing when tokens appeared before the launch", async () => {
+    const s = await setup();
+    const real = s.store.load.bind(s.store);
+    let calls = 0;
+    s.store.load = async () => {
+      calls++;
+      if (calls === 1) return null;
+      return { accessToken: "AT-OTHER", expiresAt: NOW + 3_600_000 };
+    };
+    void real;
+    const r = await s.make().requestLogin("tool");
+    expect(r.status).toBe("valid");
+    expect(s.opened).toHaveLength(0);
+    expect(await portFree(s.port)).toBe(true);
+  });
+  it("still logs in when the stored access token is unexpired but the server rejected it", async () => {
+    const s = await setup();
+    s.store.tokens = { accessToken: "AT-REJECTED", expiresAt: NOW + 3_600_000 };
+    expect((await s.make().requestLogin("tool")).status).toBe("opened");
+    expect(s.opened).toHaveLength(1);
+  });
+});
+describe("no GUI", () => {
+  it("SSH env reports no-browser, keeps the listener, names the login command and has no URL", async () => {
+    const s = await setup();
+    const m = s.make({ openBrowser: undefined, env: { SSH_CONNECTION: "1 2 3 4" } });
+    const r = await m.requestLogin("tool");
+    expect(r.status).toBe("no-browser");
+    expect(r.message).toMatch(/login/);
+    expect(r.message).not.toMatch(/https?:\/\//);
+    expect(await portFree(s.port)).toBe(false);
+  });
+  it("a failing open reports no-browser", async () => {
+    const s = await setup();
+    const m = s.make({ openBrowser: async () => { throw new Error("open failed"); } });
+    const r = await m.requestLogin("tool");
+    expect(r.status).toBe("no-browser");
+    expect(r.message).not.toMatch(/https?:\/\//);
+  });
+});
+describe("suppression", () => {
+  it("a logged-out marker suppresses auto login at startup and on tool calls", async () => {
+    const s = await setup();
+    await markLoggedOut(s.config.siteUrl, dir);
+    const m = s.make();
+    expect((await m.onStartup())?.status).toBe("logged-out");
+    expect((await m.requestLogin("tool")).status).toBe("logged-out");
+    expect(s.opened).toHaveLength(0);
+    expect(await portFree(s.port)).toBe(true);
+  });
+  it("oauthAutoLogin=false disables it", async () => {
+    const s = await setup({ oauthAutoLogin: false });
+    expect((await s.make().requestLogin("tool")).status).toBe("disabled");
+    expect((await s.make().onStartup())?.status).toBe("disabled");
+    expect(s.opened).toHaveLength(0);
+  });
+  it("non-darwin platforms and app-password mode are skipped", async () => {
+    const s = await setup();
+    expect((await s.make({ platform: "linux" }).requestLogin("tool")).status).toBe("disabled");
+    const p = await setup({ authMethod: "app-password" });
+    expect((await p.make().requestLogin("tool")).status).toBe("disabled");
+    expect(s.opened.length + p.opened.length).toBe(0);
+  });
+  it("a successful login clears the logged-out marker", async () => {
+    const s = await setup();
+    const m = s.make();
+    await m.requestLogin("tool");
+    await markLoggedOut(s.config.siteUrl, dir);
+    const state = new URL(s.opened[0]).searchParams.get("state");
+    await fetch(`http://127.0.0.1:${s.port}/callback?code=thecode&state=${state}`);
+    await vi.waitFor(async () => expect(await isLoggedOut(s.config.siteUrl, dir)).toBe(false));
+  });
+});
+describe("elicitation fallback", () => {
+  it("is used only when the open failed during a tool call", async () => {
+    const s = await setup();
+    const elicit = vi.fn(async () => undefined);
+    await s.make({ elicit }).requestLogin("tool");
+    expect(elicit).not.toHaveBeenCalled();
+    const f = await setup();
+    const elicit2 = vi.fn(async () => undefined);
+    await f.make({ elicit: elicit2, openBrowser: async () => { throw new Error("x"); } }).requestLogin("tool");
+    expect(elicit2).toHaveBeenCalledTimes(1);
+    expect(String(elicit2.mock.calls[0][0])).toMatch(/^http/);
+    const g = await setup();
+    const elicit3 = vi.fn(async () => undefined);
+    await g.make({ elicit: elicit3, openBrowser: async () => { throw new Error("x"); } }).requestLogin("startup");
+    expect(elicit3).not.toHaveBeenCalled();
+  });
+  it("a hanging elicit never blocks longer than launchWait and an error is ignored", async () => {
+    const s = await setup();
+    const t0 = Date.now();
+    const r = await s.make({ launchWaitMs: 200, elicit: () => new Promise(() => undefined), openBrowser: async () => { throw new Error("x"); } }).requestLogin("tool");
+    expect(Date.now() - t0).toBeLessThan(2000);
+    expect(r.status).toBe("no-browser");
+    const e = await setup();
+    const r2 = await e.make({ elicit: async () => { throw new Error("nope"); }, openBrowser: async () => { throw new Error("x"); } }).requestLogin("tool");
+    expect(r2.status).toBe("no-browser");
+  });
+});
+describe("secrets", () => {
+  it("logs and replies contain no token, code or secret", async () => {
+    const s = await setup();
+    s.store.tokens = { accessToken: "AT-OLD-SECRET", refreshToken: "RT-OLD-SECRET", expiresAt: NOW - STARTUP_REFRESH_GRACE_MS - 5000 };
+    const m = s.make();
+    const r = await m.onStartup();
+    const state = new URL(s.opened[0]).searchParams.get("state");
+    await fetch(`http://127.0.0.1:${s.port}/callback?code=thecode-SECRET&state=${state}`);
+    await vi.waitFor(() => expect(s.store.tokens?.accessToken).toBe("AT-NEW"));
+    const text = [...s.logs, r?.message ?? ""].join("\n");
+    for (const secret of ["AT-OLD-SECRET", "RT-OLD-SECRET", "AT-NEW", "thecode-SECRET"]) expect(text).not.toContain(secret);
+    expect(r?.message).not.toMatch(/https?:\/\//);
+  });
+});

@@ -5,7 +5,7 @@ import type { AddressInfo } from "node:net";
 import type { WPConfig } from "./config.js";
 import {
   challengeFor, generatePkce, buildAuthorizeUrl, exchangeCode, refreshTokens,
-  parseTokenResponse, runLoopbackLogin, revokeToken,
+  parseTokenResponse, runLoopbackLogin, revokeToken, PortBusyError,
 } from "./oauth.js";
 
 const SECRET = "client-secret-XYZ";
@@ -31,7 +31,7 @@ function cfg(tokenUrl: string, over: Partial<WPConfig> = {}): WPConfig {
   return {
     siteUrl: new URL(tokenUrl).origin, authMethod: "oauth", oauthClientId: "cid",
     oauthScope: "read create update delete media",
-    oauthRedirectPort: 53682, allowInsecureHttp: true, allowPrivateHosts: true, allowDestructive: false, ...over,
+    oauthRedirectPort: 53682, oauthAutoLogin: true, allowInsecureHttp: true, allowPrivateHosts: true, allowDestructive: false, ...over,
   };
 }
 
@@ -213,5 +213,32 @@ describe("loopback listener", () => {
   it("times out", async () => {
     const port = await freePort();
     await expect(runLoopbackLogin({ port, state: "s", timeoutMs: 50 })).rejects.toThrow(/timed out/);
+  });
+  it("throws PortBusyError with the unchanged message when the port is busy", async () => {
+    const port = await freePort();
+    const blocker = net.createServer().listen(port, "127.0.0.1");
+    await new Promise((r) => blocker.once("listening", r));
+    try {
+      const err = await runLoopbackLogin({ port, state: "s" }).catch((e) => e as Error);
+      expect(err).toBeInstanceOf(PortBusyError);
+      expect(err.message).toBe(`Port ${port} is busy: another login may be in progress or the port is in use.`);
+    } finally { blocker.close(); }
+  });
+  it("closes the port and rejects when the signal aborts", async () => {
+    const port = await freePort();
+    const ac = new AbortController();
+    const p = runLoopbackLogin({ port, state: "s", signal: ac.signal, onListening: () => { setTimeout(() => ac.abort(), 20); } });
+    await expect(p).rejects.toThrow("Login cancelled.");
+    const probe = net.createServer();
+    await new Promise<void>((r, j) => { probe.once("error", j); probe.listen(port, "127.0.0.1", r); });
+    probe.close();
+  });
+  it("rejects without listening when the signal is already aborted", async () => {
+    const port = await freePort();
+    const ac = new AbortController();
+    ac.abort();
+    let listened = false;
+    await expect(runLoopbackLogin({ port, state: "s", signal: ac.signal, onListening: () => { listened = true; } })).rejects.toThrow("Login cancelled.");
+    expect(listened).toBe(false);
   });
 });
