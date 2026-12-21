@@ -4,9 +4,12 @@ import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 import { z } from "zod";
 import { loadConfig, type WPConfig } from "./config.js";
 import { createWPRequester } from "./wp-client.js";
-import { AppPasswordProvider, OAuthProvider, type AuthProvider } from "./auth.js";
+import { AppPasswordProvider, AutoLoginProvider, OAuthProvider, type AuthProvider } from "./auth.js";
 import { KeychainTokenStore } from "./token-store.js";
 import { runLogin, runLogout, systemOpenBrowser } from "./login.js";
+import { AutoLoginManager, guiOpenBrowser } from "./auto-login.js";
+import { clearLoggedOut, markLoggedOut } from "./login-state.js";
+import { randomUUID } from "node:crypto";
 
 // ================ INTERFACES ================
 
@@ -1962,6 +1965,7 @@ async function main() {
           openBrowser: systemOpenBrowser,
           env: process.env,
           noBrowser: process.argv.includes("--no-browser"),
+          onLoggedIn: () => clearLoggedOut(config.siteUrl),
         },
       });
       process.exit(0);
@@ -1975,7 +1979,7 @@ async function main() {
       const revoked = await runLogout({
         config,
         store: new KeychainTokenStore(config.siteUrl),
-        deps: { log: (line) => console.error(line) },
+        deps: { log: (line) => console.error(line), onLoggedOut: () => markLoggedOut(config.siteUrl) },
       });
       process.exit(revoked ? 0 : 1);
     } catch (error) {
@@ -1983,16 +1987,50 @@ async function main() {
       process.exit(1);
     }
   }
-  const auth: AuthProvider =
-    config.authMethod === "app-password"
-      ? new AppPasswordProvider(config)
-      : new OAuthProvider({ config, store: new KeychainTokenStore(config.siteUrl) });
+  let manager: AutoLoginManager | null = null;
+  let auth: AuthProvider;
+  if (config.authMethod === "app-password") {
+    auth = new AppPasswordProvider(config);
+  } else {
+    const store = new KeychainTokenStore(config.siteUrl);
+    manager = new AutoLoginManager({
+      config,
+      store,
+      log: (line) => console.error(line),
+      openBrowser: (url) => guiOpenBrowser(url, config),
+      // URL-mode elicitation fallback: only when the client declared support for it.
+      elicit: async (url) => {
+        if (!server.server.getClientCapabilities()?.elicitation?.url) return;
+        try {
+          await server.server.elicitInput(
+            {
+              mode: "url",
+              elicitationId: randomUUID(),
+              message: "Approve the WordPress login for the MCP server, then retry your request.",
+              url,
+            },
+            { timeout: 20000 }
+          );
+        } catch {
+          // Ignored: the normal pending reply is returned either way.
+        }
+      },
+    });
+    const oauth = new OAuthProvider({ config, store });
+    auth = config.oauthAutoLogin ? new AutoLoginProvider(oauth, manager) : oauth;
+  }
   wpRequester = createWPRequester({ config, auth });
   const transport = new StdioServerTransport();
   await server.connect(transport);
   console.error("WordPress MCP Server running on stdio");
+  if (manager) {
+    const m = manager;
+    // The SDK stdio transport does not watch stdin end; cancel a pending login so the port is freed.
+    process.stdin.once("end", () => m.cancel());
+    process.stdin.once("close", () => m.cancel());
+    void m.onStartup().catch((e) => console.error("Auto login failed:", e instanceof Error ? e.message : "unknown error"));
+  }
 }
-
 main().catch((error) => {
   console.error("Fatal error in main():", error);
   process.exit(1);
