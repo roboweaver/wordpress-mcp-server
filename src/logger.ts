@@ -1,0 +1,170 @@
+import { appendFileSync, chmodSync, mkdirSync, renameSync, statSync } from "node:fs";
+import { homedir } from "node:os";
+import { dirname, join } from "node:path";
+
+/**
+ * Diagnostic logging for the server process. Every line goes to stderr and, unless disabled, to a log file, so it
+ * stays visible when the MCP client does not capture stderr. stdout is the MCP protocol channel and is never used.
+ *
+ * Lines are sanitized here, in one place: URLs, bearer tokens, token-like strings and key=value secrets are
+ * replaced, control characters are removed (one line per write) and the length is capped. Callers still must not
+ * pass secrets or response bodies.
+ *
+ * File: ~/.wordpress-mcp/server.log, one file shared by all server processes (each line carries the timestamp, pid
+ * and site origin, so processes for different sites can be told apart). Override the path with WP_MCP_LOG_FILE;
+ * set it to "off" (also "false", "none", "0") to disable the file. Directory 0700, file 0600. When the file passes
+ * MAX_LOG_BYTES it is renamed to server.log.1 (replacing the previous one) and a new file is started. Appends use
+ * O_APPEND with one write per line, so concurrent processes interleave whole lines. No logging failure throws.
+ */
+export const LOG_FILE_ENV = "WP_MCP_LOG_FILE";
+export const MAX_LOG_BYTES = 5 * 1024 * 1024;
+const MAX_LINE_CHARS = 1000;
+const DISABLE_VALUES = new Set(["off", "false", "none", "0"]);
+
+export function defaultLogPath(): string {
+  return join(homedir(), ".wordpress-mcp", "server.log");
+}
+
+/** The log file path from the environment, or null when file logging is disabled. */
+export function resolveLogPath(env: NodeJS.ProcessEnv = process.env): string | null {
+  const raw = env[LOG_FILE_ENV]?.trim();
+  if (!raw) return defaultLogPath();
+  if (DISABLE_VALUES.has(raw.toLowerCase())) return null;
+  return raw;
+}
+
+/** Removes anything that could carry a secret or a response body, and anything that would break one-line-per-write. */
+export function sanitizeLogLine(input: string): string {
+  let s = input
+    .replace(/\b[a-z][a-z0-9+.-]*:\/\/[^\s"'<>)]*/gi, "[url]")
+    .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]+/gi, "Bearer [redacted]")
+    .replace(/\b(access_token|refresh_token|token|code|code_verifier|client_secret|password|secret|state|authorization)(["']?\s*[=:]\s*)("[^"]*"|'[^']*'|[^\s,;&]+)/gi, "$1$2[redacted]")
+    .replace(/\b[A-Za-z0-9_-]{32,}\b/g, "[redacted]")
+    // eslint-disable-next-line no-control-regex
+    .replace(/[\u0000-\u001f\u007f]+/g, " ")
+    .trim();
+  if (s.length > MAX_LINE_CHARS) s = `${s.slice(0, MAX_LINE_CHARS)}...`;
+  return s;
+}
+
+function formatArgs(args: unknown[]): string {
+  return args.map((a) => (a instanceof Error ? a.message : typeof a === "string" ? a : safeString(a))).join(" ");
+}
+
+function safeString(v: unknown): string {
+  try {
+    return typeof v === "object" ? "[object]" : String(v);
+  } catch {
+    return "[unprintable]";
+  }
+}
+
+export interface LoggerOptions {
+  /** Absolute file path, or null to disable the file. */
+  filePath: string | null;
+  /** Site origin (scheme://host[:port]) written on every file line. */
+  origin: string;
+  pid?: number;
+  now?: () => Date;
+  maxBytes?: number;
+  /** Receives each sanitized line; defaults to console.error (stderr). */
+  stderr?: (line: string) => void;
+}
+
+export interface Logger {
+  (...args: unknown[]): void;
+  /** The file lines are written to, or null when disabled. */
+  readonly filePath: string | null;
+}
+
+function ensureDir(dir: string): void {
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+}
+
+function rotateIfNeeded(path: string, maxBytes: number): void {
+  try {
+    if (statSync(path).size < maxBytes) return;
+  } catch {
+    return; // no file yet
+  }
+  try {
+    renameSync(path, `${path}.1`);
+  } catch {
+    // Another process rotated first, or the rename is not allowed: keep appending.
+  }
+}
+
+export function createLogger(opts: LoggerOptions): Logger {
+  const pid = opts.pid ?? process.pid;
+  const now = opts.now ?? (() => new Date());
+  const maxBytes = opts.maxBytes ?? MAX_LOG_BYTES;
+  const toStderr = opts.stderr ?? ((l: string) => console.error(l));
+  let fileOk = opts.filePath !== null;
+  let dirReady = false;
+  const log = (...args: unknown[]): void => {
+    let line: string;
+    try {
+      line = sanitizeLogLine(formatArgs(args));
+    } catch {
+      return;
+    }
+    try {
+      toStderr(line);
+    } catch {
+      // stderr closed: ignore
+    }
+    const path = opts.filePath;
+    if (!path || !fileOk) return;
+    try {
+      if (!dirReady) {
+        ensureDir(dirname(path));
+        dirReady = true;
+      }
+      rotateIfNeeded(path, maxBytes);
+      const text = `${now().toISOString()} pid=${pid} site=${opts.origin.replace(/[^\x21-\x7e]/g, "")} ${line}\n`;
+      appendFileSync(path, text, { mode: 0o600, flag: "a" });
+      // Tighten a pre-existing file; a failure here must not disable logging.
+      try {
+        chmodSync(path, 0o600);
+      } catch {
+        // ignore
+      }
+    } catch {
+      // Unwritable path or full disk: stop trying, stderr still has the line.
+      fileOk = false;
+    }
+  };
+  return Object.assign(log, { filePath: opts.filePath }) as Logger;
+}
+
+let active: Logger | null = null;
+
+/** Called once by the server at startup (not by the login/logout subcommands). */
+export function initLogger(siteUrl: string, env: NodeJS.ProcessEnv = process.env): Logger {
+  let origin = siteUrl;
+  try {
+    origin = new URL(siteUrl).origin;
+  } catch {
+    // keep the raw string
+  }
+  active = createLogger({ filePath: resolveLogPath(env), origin });
+  return active;
+}
+
+/** Logs through the server logger, or to stderr only (sanitized) before initLogger runs. */
+export function logLine(...args: unknown[]): void {
+  if (active) {
+    active(...args);
+    return;
+  }
+  try {
+    console.error(sanitizeLogLine(formatArgs(args)));
+  } catch {
+    // never throw from logging
+  }
+}
+
+/** For user-facing replies: where the server log can be read. */
+export function logLocation(): string {
+  return active?.filePath ? `the server log at ${active.filePath}` : "the server log on stderr";
+}

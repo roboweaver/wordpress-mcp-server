@@ -8,6 +8,7 @@ import { AppPasswordProvider, AutoLoginProvider, OAuthProvider, type AuthProvide
 import { KeychainTokenStore } from "./token-store.js";
 import { runLogin, runLogout, systemOpenBrowser } from "./login.js";
 import { AutoLoginManager, guiOpenBrowser, runLoginTool } from "./auto-login.js";
+import { initLogger, logLine } from "./logger.js";
 import { clearLoggedOut, markLoggedOut } from "./login-state.js";
 import { randomUUID } from "node:crypto";
 
@@ -2003,6 +2004,8 @@ async function main() {
       process.exit(1);
     }
   }
+  // Server mode only (the login/logout subcommands above print to stderr for the user and never write the log file).
+  initLogger(config.siteUrl);
   let manager: AutoLoginManager | null = null;
   let auth: AuthProvider;
   if (config.authMethod === "app-password") {
@@ -2035,7 +2038,7 @@ async function main() {
           return false;
         }
       },
-      log: (line) => console.error(line),
+      log: (line) => logLine(line),
       openBrowser: (url) => guiOpenBrowser(url, config),
       // URL-mode elicitation fallback: only when the client declared support for it.
       elicit: async (url) => {
@@ -2060,25 +2063,25 @@ async function main() {
     auth = new AutoLoginProvider(oauth, manager);
   }
   wpRequester = createWPRequester({ config, auth });
-  // One-time stderr line (visible in the client's MCP log) stating which elicitation modes the client declared.
+  // One-time log line stating which elicitation modes the client declared.
   server.server.oninitialized = () => {
     const e = server.server.getClientCapabilities()?.elicitation;
-    console.error(
+    logLine(
       `MCP client elicitation capability: ${e ? `declared (form=${e.form !== undefined || e.url === undefined}, url=${e.url !== undefined})` : "not declared"}`
     );
   };
   const transport = new StdioServerTransport();
   await server.connect(transport);
-  console.error("WordPress MCP Server running on stdio");
+  logLine("WordPress MCP Server running on stdio");
   if (manager) {
     const m = manager;
     // The SDK stdio transport does not watch stdin end; cancel a pending login so the port is freed.
     process.stdin.once("end", () => m.cancel());
     process.stdin.once("close", () => m.cancel());
-    void m.onStartup().catch((e) => console.error("Auto login failed:", e instanceof Error ? e.message : "unknown error"));
+    void m.onStartup().catch((e) => logLine("Auto login failed:", e instanceof Error ? e.message : "unknown error"));
   }
 }
 main().catch((error) => {
-  console.error("Fatal error in main():", error);
+  logLine("Fatal error in main():", error);
   process.exit(1);
 });

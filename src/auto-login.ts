@@ -5,6 +5,7 @@ import type { Endpoints } from "./discovery.js";
 import type { HttpPost } from "./oauth.js";
 import { PortBusyError } from "./oauth.js";
 import { LoginSkipped, runLogin as defaultRunLogin, systemOpenBrowser, type LoginDeps } from "./login.js";
+import { logLine, logLocation } from "./logger.js";
 import { clearLoggedOut, defaultStateDir, isLoggedOut, readLastLaunch, writeLastLaunch } from "./login-state.js";
 /** After this long past access-token expiry an IndieAuth refresh token (about 300 s lifetime) is certainly dead. */
 export const STARTUP_REFRESH_GRACE_MS = 600_000;
@@ -111,7 +112,7 @@ function messageFor(status: AutoLoginStatus): string | undefined {
     case "declined":
       return "The user did not confirm the WordPress login, so no login page was opened. Do not retry unless the user asks to log in.";
     case "failed":
-      return `The WordPress login could not be started (see the server log on stderr). Try the login tool again, or run: ${loginCommand()}`;
+      return `The WordPress login could not be started (see ${logLocation()}). Try the login tool again, or run: ${loginCommand()}`;
     default:
       return undefined;
   }
@@ -165,7 +166,7 @@ export class AutoLoginManager {
     this.stateDir = deps.stateDir ?? defaultStateDir();
     this.cooldownMs = deps.cooldownMs ?? COOLDOWN_MS;
     this.launchWaitMs = deps.launchWaitMs ?? LAUNCH_WAIT_MS;
-    this.log = deps.log ?? ((l) => console.error(l));
+    this.log = deps.log ?? ((l) => logLine(l));
     this.now = deps.now ?? Date.now;
   }
   private get hasEndpointOverrides(): boolean {
@@ -332,7 +333,7 @@ export class AutoLoginManager {
           decide("opened");
         } catch {
           decide("no-browser");
-          this.log("Could not open a browser automatically; open the login URL above manually or run the login command.");
+          this.log("Could not open a browser automatically; run the login command.");
           if (reason !== "startup" && this.deps.elicit) await this.deps.elicit(url).catch(() => undefined);
         }
       },
@@ -368,18 +369,18 @@ export class AutoLoginManager {
   }
 }
 
-const LOGIN_TOOL_FAILED = "The WordPress login could not be started. See the server log on stderr.";
+const loginToolFailed = () => `The WordPress login could not be started. See ${logLocation()}.`;
 /** Body of the login tool. Logs a sanitized line (message only, never tokens, codes or URLs) when the login fails to start. */
 export async function runLoginTool(
   manager: Pick<AutoLoginManager, "loginNow">,
   force: boolean,
-  logErr: (...args: unknown[]) => void = console.error
+  logErr: (...args: unknown[]) => void = logLine
 ): Promise<string> {
   try {
     const r = await manager.loginNow({ force });
-    return r.message ?? LOGIN_TOOL_FAILED;
+    return r.message ?? loginToolFailed();
   } catch (e) {
     logErr("Login tool failed:", e instanceof Error ? e.message : "unknown error");
-    return LOGIN_TOOL_FAILED;
+    return loginToolFailed();
   }
 }

@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { promises as fs } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { logLine } from "./logger.js";
 /** Small per-site markers shared by every server process, kept next to oauth.lock. They never hold secrets. */
 export function defaultStateDir(): string {
   return join(homedir(), ".wordpress-mcp");
@@ -24,7 +25,7 @@ async function write(path: string, dir: string, content: string): Promise<void> 
     await fs.writeFile(path, content, { mode: 0o600 });
     await fs.chmod(path, 0o600);
   } catch {
-    console.error("Warning: could not write the WordPress MCP login state file.");
+    logLine("Warning: could not write the WordPress MCP login state file.");
   }
 }
 export async function markLoggedOut(siteUrl: string, dir: string = defaultStateDir()): Promise<void> {

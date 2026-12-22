@@ -3,6 +3,7 @@ import { promises as fs } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import type { WPConfig } from "./config.js";
+import { logLine } from "./logger.js";
 import type { StoredTokens, TokenStore } from "./token-store.js";
 import { refreshTokens as defaultRefresh, EndpointError, type TokenResult } from "./oauth.js";
 import { discoverEndpoints, type Endpoints } from "./discovery.js";
@@ -243,7 +244,7 @@ export class OAuthProvider implements AuthProvider {
       } catch {
         // The old refresh token is already rotated away, so keep the new ones for this process.
         this.unsaved = { tokens: next, replacedRefresh: refreshToken, replacedAccess: latest.accessToken };
-        console.error(PERSIST_WARNING);
+        logLine(PERSIST_WARNING);
       }
       this.rejectedAccessToken = null;
       return `Bearer ${result.accessToken}`;
