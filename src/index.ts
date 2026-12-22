@@ -1815,6 +1815,7 @@ async function main() {
       config,
       store,
       loginRequired: () => oauth.isLoginRequired(),
+      onLoggedIn: () => oauth.invalidateTokenCache(),
       // Form elicitation confirms overriding a logout, WP_OAUTH_AUTO_LOGIN=false or `force`. Fails closed when the
       // client cannot show a form (see confirmWithClient); WP_MCP_LOGIN_NO_CONFIRM=true opts out.
       confirmOverride: (kind) =>

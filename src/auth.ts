@@ -96,6 +96,12 @@ export interface OAuthProviderDeps {
 }
 
 const EXPIRY_SKEW_MS = 60_000;
+/**
+ * How long tokens read from the store are reused before the next read. Each read spawns `security` on macOS, so
+ * every request would otherwise pay for a process spawn. A logout or login done by another process is seen after at
+ * most this long; own saves, onUnauthorized and refreshes invalidate at once. Missing tokens are never cached.
+ */
+export const TOKEN_CACHE_TTL_MS = 5_000;
 // Longest legitimate lock hold: one token POST (30 s timeout) plus up to three Keychain calls (10 s timeout each,
 // see token-store.ts), about 60 s. Discovery runs before the lock is taken.
 // Waiters wait longer than that (90 s) so they outlast a working holder; a lock is stale after 120 s, so after a
@@ -146,8 +152,21 @@ export class OAuthProvider implements AuthProvider {
     return t.expiresAt === undefined || t.expiresAt - EXPIRY_SKEW_MS > this.now();
   }
 
-  private async loadTokens(): Promise<StoredTokens | null> {
-    const stored = await this.store.load();
+  private cache: { stored: StoredTokens; at: number } | null = null;
+  /** Drops the cached tokens so the next read goes to the store (after a save, clear, 401 or an in-process login). */
+  invalidateTokenCache(): void {
+    this.cache = null;
+  }
+  /** `fresh` skips the cache (used inside the refresh lock, where the store is the source of truth). */
+  private async loadTokens(fresh = false): Promise<StoredTokens | null> {
+    let stored: StoredTokens | null;
+    const c = this.cache;
+    if (!fresh && c && this.now() - c.at >= 0 && this.now() - c.at < TOKEN_CACHE_TTL_MS) {
+      stored = c.stored;
+    } else {
+      stored = await this.store.load();
+      this.cache = stored ? { stored, at: this.now() } : null;
+    }
     const u = this.unsaved;
     if (!u) return stored;
     const stillOld =
@@ -184,6 +203,7 @@ export class OAuthProvider implements AuthProvider {
   async onUnauthorized(rejectedHeader: string): Promise<string | null> {
     const rejected = rejectedHeader.replace(/^Bearer /, "");
     this.rejectedAccessToken = rejected;
+    this.invalidateTokenCache();
     const tokens = await this.loadTokens();
     if (!tokens) throw new LoginRequiredError();
     // A different, usable token appeared (new login or another process refreshed).
@@ -219,7 +239,7 @@ export class OAuthProvider implements AuthProvider {
     const release = await this.acquireLock();
     try {
       // Another process may have refreshed while we waited for the lock.
-      const latest = await this.loadTokens();
+      const latest = await this.loadTokens(true);
       if (!latest) throw new LoginRequiredError();
       if (latest.accessToken !== current.accessToken && latest.accessToken !== this.rejectedAccessToken && this.isFresh(latest)) {
         return `Bearer ${latest.accessToken}`;
@@ -246,7 +266,9 @@ export class OAuthProvider implements AuthProvider {
       try {
         await this.store.save(next);
         this.unsaved = null;
+        this.invalidateTokenCache();
       } catch {
+        this.invalidateTokenCache();
         // The old refresh token is already rotated away, so keep the new ones for this process.
         this.unsaved = { tokens: next, replacedRefresh: refreshToken, replacedAccess: latest.accessToken };
         logLine(PERSIST_WARNING);

@@ -146,6 +146,8 @@ export interface AutoLoginDeps {
   launchWaitMs?: number;
   listenerTimeoutMs?: number;
   log?: (line: string) => void;
+  /** Called after this process stored new tokens from a login. */
+  onLoggedIn?: () => void;
   platform?: string;
   env?: Record<string, string | undefined>;
   now?: () => number;
@@ -384,7 +386,10 @@ export class AutoLoginManager {
           if (reason !== "startup" && this.deps.elicit) await this.deps.elicit(url).catch(() => undefined);
         }
       },
-      onLoggedIn: () => clearLoggedOut(config.siteUrl, this.stateDir),
+      onLoggedIn: async () => {
+        this.deps.onLoggedIn?.();
+        await clearLoggedOut(config.siteUrl, this.stateDir);
+      },
     };
     (this.deps.runLogin ?? defaultRunLogin)({ config, store, deps: loginDeps }).then(
       () => decide("opened"),
