@@ -28,11 +28,15 @@ describe("checkClientDocument", () => {
     expect(seen[0]!.timeout).toBeGreaterThan(0);
     expect(seen[0]!.maxContentLength).toBeGreaterThan(0);
   });
-  it("rejects an http client id unless insecure HTTP is allowed, without fetching", async () => {
+  it("skips an http client id unless insecure HTTP is allowed: no fetch, no throw, logs a skip line", async () => {
     let fetched = 0;
     const http = (async () => { fetched++; return { status: 200, data: {}, headers: {} }; }) as HttpGet;
-    await expect(checkClientDocument({ ...config, oauthClientId: "http://example.com/c.json" }, { http })).rejects.toBeInstanceOf(ClientDocumentError);
+    const lines: string[] = [];
+    await expect(checkClientDocument({ ...config, oauthClientId: "http://example.com/c.json" }, { http, log: (l) => lines.push(l) })).resolves.toBeUndefined();
     expect(fetched).toBe(0);
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toMatch(/skipped.*not reachable/);
+    expect(lines[0]).not.toMatch(/https?:\/\//);
   });
   it.each([
     ["a network error", (async () => { throw new Error("ECONNRESET https://example.com/secret"); }) as HttpGet],

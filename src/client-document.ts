@@ -15,9 +15,10 @@ export class ClientDocumentError extends Error {
  * fails early when its redirect_uris does not list the loopback redirect URI for WP_OAUTH_REDIRECT_PORT. Without this
  * check a changed port fails later, at the IndieAuth approval page, with an error that does not name the cause.
  *
- * Fails only on a definite mismatch (the document parsed and lists redirect_uris without our URI) or when the URL
- * safety checks reject WP_OAUTH_CLIENT_ID. A document that cannot be fetched or understood (network error, non-200,
- * not JSON, no redirect_uris list) is logged and the login continues: IndieAuth fetches the same document and
+ * Fails only on a definite mismatch (the document parsed and lists redirect_uris without our URI). A client ID the URL
+ * safety rules do not allow this server to fetch (for example a container-internal host name that IndieAuth reaches
+ * from inside Docker) is never fetched; the check is skipped with a log line. A document that cannot be fetched or
+ * understood (network error, non-200, not JSON, no redirect_uris list) is likewise logged and the login continues: IndieAuth fetches the same document and
  * refuses a redirect URI it does not list, so a transient failure here must not block a login that would succeed.
  * One fetch per call; messages and log lines carry no URL, body or token.
  */
@@ -31,7 +32,8 @@ export async function checkClientDocument(
   try {
     await validateTarget(clientId, config);
   } catch {
-    throw new ClientDocumentError("WP_OAUTH_CLIENT_ID was rejected by the URL safety checks (HTTPS is required unless WP_ALLOW_INSECURE_HTTP allows a loopback address).");
+    log("Client document check skipped: the client ID is not reachable under the URL safety rules. Continuing; WordPress will check it at approval.");
+    return;
   }
   let status: number;
   let data: unknown;
