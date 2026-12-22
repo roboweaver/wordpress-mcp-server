@@ -233,6 +233,7 @@ These tools require a Jetpack-connected site and elevated privileges.
 - Keep `WP_ALLOW_DESTRUCTIVE`, `WP_ALLOW_INSECURE_HTTP`, and `WP_ALLOW_PRIVATE_HOSTS` off unless you specifically need them.
 - Use `WP_ALLOWED_HOSTS` to pin the server to known hosts.
 - Keep the token lifetime short (default 4 hours) and run `logout` when you stop working. If you use the legacy app-password method, rotate Application Passwords periodically.
+- Known limitation (DNS rebinding, #17): the SSRF guard validates the resolved addresses before each request but does not pin them for the connection, so DNS rebinding is not fully prevented. The risk is limited: the server only talks to the configured site's origin, and HTTPS with certificate checks is required by default. `WP_ALLOW_INSECURE_HTTP` and `WP_ALLOW_PRIVATE_HOSTS` are meant only for local testing.
 
 ## Development
 
