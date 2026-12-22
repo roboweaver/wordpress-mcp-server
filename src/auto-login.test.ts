@@ -6,8 +6,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { WPConfig } from "./config.js";
 import type { HttpPost } from "./oauth.js";
+import type { HttpGet } from "./discovery.js";
 import { MemoryTokenStore, type StoredTokens } from "./token-store.js";
-import { markLoggedOut, isLoggedOut, writeLastLaunch } from "./login-state.js";
+import { markLoggedOut, isLoggedOut, writeLastLaunch, readLastLaunch } from "./login-state.js";
 import {
   AutoLoginManager, assessTokens, confirmWithClient, runLoginTool, guiOpenBrowser, validateOpenUrl, PENDING_STATUSES, STARTUP_REFRESH_GRACE_MS, MIN_PROMPT_INTERVAL_MS,
   type AutoLoginDeps,
@@ -35,7 +36,7 @@ async function setup(over: Partial<WPConfig> = {}) {
   const port = await freePort();
   const SITE = `http://127.0.0.1:${9000 + siteCounter++}`;
   const config = {
-    siteUrl: SITE, authMethod: "oauth", oauthClientId: "cid", oauthScope: "read", oauthRedirectPort: port,
+    siteUrl: SITE, authMethod: "oauth", oauthClientId: `${SITE}/client.json`, oauthScope: "read", oauthRedirectPort: port,
     oauthAutoLogin: true, allowInsecureHttp: true, allowPrivateHosts: true, allowDestructive: false, ...over,
   } as WPConfig;
   const store = new MemoryTokenStore();
@@ -46,6 +47,7 @@ async function setup(over: Partial<WPConfig> = {}) {
     config, store, stateDir: dir, platform: "darwin", env: {}, now: () => NOW, log: (l) => logs.push(l),
     openBrowser: async (url) => { opened.push(url); },
     discover: async () => { discovered.n++; return { authorize: `${SITE}/oauth/authorize/`, token: `${SITE}/oauth/token/` }; },
+    httpGet: (async () => ({ status: 200, data: { redirect_uris: [`http://127.0.0.1:${port}/callback`] }, headers: {} })) as HttpGet,
     http: (async () => ({ status: 200, data: { access_token: "AT-NEW", token_type: "Bearer", expires_in: 3600 } })) as HttpPost,
   });
   const make = (extra: Partial<AutoLoginDeps> = {}) => {
@@ -212,6 +214,25 @@ describe("AutoLoginManager.requestLogin", () => {
     expect(Date.now() - t0).toBeLessThan(2000);
     expect(r.status).toBe("starting");
     expect(PENDING_STATUSES).toContain(r.status);
+  });
+  it("makes no client document request when the attempt is skipped as valid", async () => {
+    const s = await setup();
+    let calls = 0;
+    s.store.load = async () => (++calls === 1 ? null : { accessToken: "AT-OTHER", expiresAt: NOW + 3_600_000 });
+    const httpGet = vi.fn();
+    const r = await s.make({ httpGet: httpGet as unknown as HttpGet }).requestLogin("tool");
+    expect(r.status).toBe("valid");
+    expect(httpGet).not.toHaveBeenCalled();
+  });
+  it("a client document mismatch fails, writes no launch marker and does not extend the cooldown", async () => {
+    const s = await setup();
+    const bad = (async () => ({ status: 200, data: { redirect_uris: ["http://127.0.0.1:1/callback"] }, headers: {} })) as HttpGet;
+    const m = s.make({ httpGet: bad });
+    expect((await m.requestLogin("tool")).status).toBe("failed");
+    expect(await readLastLaunch(s.config.siteUrl, dir)).toBeNull();
+    expect(await portFree(s.port)).toBe(true);
+    // The in-process cooldown was cleared, so a second request tries again instead of reporting cooldown.
+    expect((await m.requestLogin("tool")).status).toBe("failed");
   });
   it("reports valid and opens nothing when tokens appeared before the launch", async () => {
     const s = await setup();

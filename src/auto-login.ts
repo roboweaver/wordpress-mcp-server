@@ -1,10 +1,12 @@
+import { createServer } from "node:net";
 import { resolve } from "node:path";
 import type { WPConfig } from "./config.js";
 import type { StoredTokens, TokenStore } from "./token-store.js";
-import type { Endpoints } from "./discovery.js";
+import type { Endpoints, HttpGet } from "./discovery.js";
 import type { HttpPost } from "./oauth.js";
 import { PortBusyError } from "./oauth.js";
 import { LoginSkipped, runLogin as defaultRunLogin, systemOpenBrowser, type LoginDeps } from "./login.js";
+import { ClientDocumentError } from "./client-document.js";
 import { logLine, logLocation } from "./logger.js";
 import { clearLoggedOut, defaultStateDir, isLoggedOut, readLastLaunch, writeLastLaunch } from "./login-state.js";
 /** After this long past access-token expiry an IndieAuth refresh token (about 300 s lifetime) is certainly dead. */
@@ -140,12 +142,16 @@ export interface AutoLoginDeps {
   openBrowser?: (url: string) => Promise<void>;
   discover?: (config: WPConfig) => Promise<Endpoints>;
   http?: HttpPost;
+  /** GET for the client document check at login (tests inject it). */
+  httpGet?: HttpGet;
   /** Directory for the cooldown and logged-out markers. */
   stateDir?: string;
   cooldownMs?: number;
   launchWaitMs?: number;
   listenerTimeoutMs?: number;
   log?: (line: string) => void;
+  /** Called after this process stored new tokens from a login. */
+  onLoggedIn?: () => void;
   platform?: string;
   env?: Record<string, string | undefined>;
   now?: () => number;
@@ -161,6 +167,14 @@ export interface AutoLoginDeps {
    * false when the user declined, "unavailable" when the client cannot ask (fails closed). Must bound its own duration.
    */
   confirmOverride?: (kind: "override" | "force") => Promise<boolean | "unavailable">;
+}
+/** True when something already listens on the loopback port (a login in another process). Binds and releases at once. */
+function portInUse(port: number): Promise<boolean> {
+  return new Promise((resolve) => {
+    const probe = createServer();
+    probe.once("error", (e: NodeJS.ErrnoException) => resolve(e.code === "EADDRINUSE"));
+    probe.listen(port, "127.0.0.1", () => probe.close(() => resolve(false)));
+  });
 }
 class Skip extends LoginSkipped {
   constructor(readonly reason: "cooldown" | "valid") {
@@ -353,25 +367,35 @@ export class AutoLoginManager {
       settleLaunch(s);
     };
     const open = this.deps.openBrowser ?? ((url: string) => guiOpenBrowser(url, config, this.deps.env ?? process.env));
+    const skipCheck = async (early = false): Promise<void> => {
+      const current = await this.loadTokens();
+      if (
+        current && current.accessToken !== triggerAccessToken &&
+        assessTokens(current, this.now(), { hasEndpointOverrides: this.hasEndpointOverrides }) === "valid"
+      ) {
+        throw new Skip("valid");
+      }
+      const last = await readLastLaunch(config.siteUrl, this.stateDir);
+      if (last !== null && this.now() - last < minIntervalMs) {
+        // Before the port is bound, a marker may belong to a login another process is still running: report that.
+        if (early && (await portInUse(config.oauthRedirectPort))) throw new PortBusyError(config.oauthRedirectPort);
+        throw new Skip("cooldown");
+      }
+    };
     const loginDeps: LoginDeps = {
       log: this.log,
       env: this.deps.env ?? process.env,
       noBrowser: false,
       http: this.deps.http,
+      httpGet: this.deps.httpGet,
       discover: this.deps.discover,
       timeoutMs: this.deps.listenerTimeoutMs,
       signal: ac.signal,
+      // Early read-only pass so a skipped attempt makes no request; repeated under the port, where the marker is written.
+      precheck: () => skipCheck(true),
       beforeLaunch: async () => {
         // Runs while this process holds the loopback port, so the checks and the marker write cannot race.
-        const current = await this.loadTokens();
-        if (
-          current && current.accessToken !== triggerAccessToken &&
-          assessTokens(current, this.now(), { hasEndpointOverrides: this.hasEndpointOverrides }) === "valid"
-        ) {
-          throw new Skip("valid");
-        }
-        const last = await readLastLaunch(config.siteUrl, this.stateDir);
-        if (last !== null && this.now() - last < minIntervalMs) throw new Skip("cooldown");
+        await skipCheck();
         await writeLastLaunch(config.siteUrl, this.now(), this.stateDir);
       },
       openBrowser: async (url) => {
@@ -384,7 +408,10 @@ export class AutoLoginManager {
           if (reason !== "startup" && this.deps.elicit) await this.deps.elicit(url).catch(() => undefined);
         }
       },
-      onLoggedIn: () => clearLoggedOut(config.siteUrl, this.stateDir),
+      onLoggedIn: async () => {
+        this.deps.onLoggedIn?.();
+        await clearLoggedOut(config.siteUrl, this.stateDir);
+      },
     };
     (this.deps.runLogin ?? defaultRunLogin)({ config, store, deps: loginDeps }).then(
       () => decide("opened"),
@@ -397,6 +424,8 @@ export class AutoLoginManager {
           this.lastAttemptAt = null;
           decide(e.reason === "cooldown" ? "cooldown" : "valid");
         } else {
+          // A client document mismatch happens before any marker is written and nothing was launched.
+          if (e instanceof ClientDocumentError) this.lastAttemptAt = null;
           decide("failed");
           if (!(e instanceof Error && e.message === "Login cancelled.")) {
             this.log(`Automatic WordPress login did not complete: ${e instanceof Error ? e.message : "unknown error"}`);

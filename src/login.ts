@@ -7,6 +7,8 @@ import {
 } from "./oauth.js";
 import { discoverEndpoints, type Endpoints } from "./discovery.js";
 import { validateTarget } from "./security.js";
+import { checkClientDocument } from "./client-document.js";
+import type { HttpGet } from "./discovery.js";
 
 export interface LoginDeps {
   /** Writes a line to stderr (stdout is the MCP channel). */
@@ -15,11 +17,18 @@ export interface LoginDeps {
   env: Record<string, string | undefined>;
   noBrowser: boolean;
   http?: HttpPost;
+  /** GET used for the client document check; defaults to axios. */
+  httpGet?: HttpGet;
   /** Endpoint resolution; defaults to overrides then discovery. */
   discover?: (config: WPConfig) => Promise<Endpoints>;
   timeoutMs?: number;
   /** Aborting cancels a pending login and releases the loopback port. */
   signal?: AbortSignal;
+  /**
+   * Read-only skip check run before the port is bound and before the client document is fetched. Throw LoginSkipped
+   * when this attempt is not needed, so a skipped attempt makes no request. Must not write any launch marker.
+   */
+  precheck?: () => Promise<void>;
   /** Awaited first in onListening (port already bound). Throw LoginSkipped to abort before any browser opens. */
   beforeLaunch?: () => Promise<void>;
   /** Called after the tokens were saved successfully. */
@@ -46,6 +55,10 @@ export async function runLogin({ config, store, deps }: { config: WPConfig; stor
   const clientSecret = storedSecret ?? envSecret ?? null;
   const secretIsNew = !storedSecret && !!envSecret;
 
+  // Before the port is bound and before beforeLaunch writes the launch marker, so a slow or failing document neither
+  // holds the port nor counts as a launch. A skipped attempt (valid tokens, cooldown) returns here with no request.
+  await deps.precheck?.();
+  await checkClientDocument(config, { http: deps.httpGet, log: deps.log });
   const { verifier, challenge } = generatePkce();
   const state = generateState();
   const authorizeUrl = buildAuthorizeUrl(config, endpoints.authorize, state, challenge);

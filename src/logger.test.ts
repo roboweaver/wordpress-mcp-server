@@ -56,6 +56,31 @@ describe("createLogger", () => {
     expect(text).toContain("[url]");
   });
 
+  it("redacts whitespace-separated secrets and 24+ character strings but keeps ordinary text readable", () => {
+    const out = sanitizeLogLine("token abc123def secret Zk9x2Lm4 password hunter2x code Ab12Cd34 id " + "b".repeat(24));
+    for (const bad of ["abc123def", "Zk9x2Lm4", "hunter2x", "Ab12Cd34", "b".repeat(24)]) expect(out).not.toContain(bad);
+    const ok = "Token refresh failed with exit code 44 for item 12345 (secret store unavailable)";
+    expect(sanitizeLogLine(ok)).toBe(ok);
+  });
+
+  it("always redacts the value after the strongest keys, even short all-letter or all-digit values", () => {
+    const out = sanitizeLogLine("access_token abcdefgh refresh_token 12345678 client_secret hunter password swordfish code_verifier abcdefgh authorization Basic123");
+    for (const bad of ["abcdefgh", "12345678", "hunter", "swordfish", "Basic123"]) expect(out).not.toContain(bad);
+    expect(out).toContain("access_token [redacted]");
+  });
+  it("keeps the heuristic for the ambiguous words token, code and secret", () => {
+    const ok = "token refresh needed; code 123456 returned; secret rotation planned";
+    expect(sanitizeLogLine(ok)).toBe(ok);
+  });
+  it("stats and chmods rarely: not on every write", () => {
+    const path = join(dir, "server.log");
+    const log = createLogger({ filePath: path, origin: "o", stderr: () => undefined });
+    log("first");
+    chmodSync(path, 0o644);
+    for (let i = 0; i < 20; i++) log(`line ${i}`);
+    expect(mode(path)).toBe(0o644); // chmod only after the first write
+  });
+
   it("truncates very long lines", () => {
     expect(sanitizeLogLine("word ".repeat(1000)).length).toBeLessThan(1010);
   });

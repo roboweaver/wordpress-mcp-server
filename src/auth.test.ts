@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { promises as fsp } from "node:fs";
 import type { WPConfig } from "./config.js";
 import { EndpointError } from "./oauth.js";
-import { AppPasswordProvider, AutoLoginProvider, LoginPendingError, LoginRequiredError, OAuthProvider, type RefreshFn } from "./auth.js";
+import { AppPasswordProvider, AutoLoginProvider, LoginPendingError, LoginRequiredError, OAuthProvider, TOKEN_CACHE_TTL_MS, type RefreshFn } from "./auth.js";
 import { AutoLoginManager } from "./auto-login.js";
 import { createWPRequester } from "./wp-client.js";
 import { MemoryTokenStore } from "./token-store.js";
@@ -97,6 +97,7 @@ describe("OAuthProvider", () => {
     await expect(p.onUnauthorized("Bearer AT")).rejects.toBeInstanceOf(LoginRequiredError);
     expect(await p.isLoginRequired()).toBe(true);
     store.tokens = { accessToken: "AT2", refreshToken: "RT2", expiresAt: now + 3_600_000 };
+    now += TOKEN_CACHE_TTL_MS; // another process's login is seen after the cache TTL
     expect(await p.isLoginRequired()).toBe(false);
   });
   it("isLoginRequired: true with no tokens; a transient refresh failure does not require login", async () => {
@@ -106,6 +107,14 @@ describe("OAuthProvider", () => {
     const p = provider();
     await p.onUnauthorized("Bearer AT").catch(() => undefined);
     expect(await p.isLoginRequired()).toBe(false);
+  });
+  it("uses WP_OAUTH_TOKEN_URL directly and skips discovery on refresh", async () => {
+    let discovered = 0;
+    const p = new OAuthProvider({ config: { ...config, oauthTokenUrl: "https://example.com/custom-token" }, store, refresh: (d, r) => { calls.push(r); deps.push({ tokenUrl: d.tokenUrl }); return refreshImpl(d, r); }, discover: async () => { discovered++; throw new Error("must not run"); }, now: () => now, lockDir: dir, sleep: async () => {} });
+    store.tokens = { accessToken: "AT", refreshToken: "RT", expiresAt: now - 1 };
+    await p.getAuthHeader();
+    expect(discovered).toBe(0);
+    expect(deps[0]?.tokenUrl).toBe("https://example.com/custom-token");
   });
   it("a failed discovery is a retryable error, not a latched login-required", async () => {
     let fail = true;
@@ -219,6 +228,7 @@ describe("OAuthProvider", () => {
     const p = provider();
     await expect(p.onUnauthorized("Bearer AT")).rejects.toBeInstanceOf(LoginRequiredError);
     store.tokens = { accessToken: "AT2", expiresAt: now + 3_600_000 };
+    now += TOKEN_CACHE_TTL_MS;
     expect(await p.getAuthHeader()).toBe("Bearer AT2");
   });
 
@@ -391,5 +401,75 @@ describe("LoginRequiredError and AutoLoginProvider", () => {
     store.tokens = { accessToken: "AT-LATER", expiresAt: now + 3_600_000 };
     expect(await req({ endpoint: "posts" })).toEqual({ ok: true });
     expect((http.mock.calls[0] as unknown[])[0]).toMatchObject({ headers: { Authorization: "Bearer AT-LATER" } });
+  });
+});
+describe("token cache", () => {
+  function counted() {
+    let loads = 0;
+    const orig = store.load.bind(store);
+    store.load = async () => { loads++; return orig(); };
+    return () => loads;
+  }
+  beforeEach(() => { store.tokens = { accessToken: "AT", refreshToken: "RT", expiresAt: now + 3_600_000 }; });
+  it("reads the store once for requests within the TTL", async () => {
+    const loads = counted();
+    const p = provider();
+    await p.getAuthHeader(); await p.getAuthHeader(); await p.getAuthHeader();
+    expect(loads()).toBe(1);
+  });
+  it("reads again after the TTL and sees a change made by another process", async () => {
+    const loads = counted();
+    const p = provider();
+    expect(await p.getAuthHeader()).toBe("Bearer AT");
+    store.tokens = { accessToken: "AT2", refreshToken: "RT", expiresAt: now + 3_600_000 };
+    expect(await p.getAuthHeader()).toBe("Bearer AT");
+    now += TOKEN_CACHE_TTL_MS;
+    expect(await p.getAuthHeader()).toBe("Bearer AT2");
+    expect(loads()).toBe(2);
+  });
+  it("does not cache missing tokens, so a login is seen at once", async () => {
+    store.tokens = null;
+    const p = provider();
+    await expect(p.getAuthHeader()).rejects.toBeInstanceOf(LoginRequiredError);
+    store.tokens = { accessToken: "NEW", refreshToken: "RT", expiresAt: now + 3_600_000 };
+    expect(await p.getAuthHeader()).toBe("Bearer NEW");
+  });
+  it("onUnauthorized and invalidateTokenCache force a fresh read", async () => {
+    const loads = counted();
+    const p = provider();
+    await p.getAuthHeader();
+    store.tokens = { accessToken: "AT2", refreshToken: "RT", expiresAt: now + 3_600_000 };
+    expect(await p.onUnauthorized("Bearer AT")).toBe("Bearer AT2");
+    store.tokens = { accessToken: "AT3", refreshToken: "RT", expiresAt: now + 3_600_000 };
+    p.invalidateTokenCache();
+    expect(await p.getAuthHeader()).toBe("Bearer AT3");
+    expect(loads()).toBe(3);
+  });
+  it("a load in flight during invalidation does not repopulate the cache", async () => {
+    const p = provider();
+    let release!: () => void;
+    const gate = new Promise<void>((r) => { release = r; });
+    const orig = store.load.bind(store);
+    let first = true;
+    store.load = async () => {
+      const v = await orig();
+      if (first) { first = false; await gate; }
+      return v;
+    };
+    const slow = p.getAuthHeader(); // loads AT, then waits
+    await Promise.resolve();
+    store.tokens = { accessToken: "AT2", refreshToken: "RT", expiresAt: now + 3_600_000 };
+    p.invalidateTokenCache();
+    release();
+    expect(await slow).toBe("Bearer AT"); // the in-flight caller still gets what it loaded
+    expect(await p.getAuthHeader()).toBe("Bearer AT2"); // but the stale value was not cached
+  });
+  it("a refresh reads the store uncached inside the lock and the next request sees the saved tokens", async () => {
+    const p = provider();
+    store.tokens = { accessToken: "AT", refreshToken: "RT", expiresAt: now + 30_000 }; // inside the skew: needs refresh
+    refreshImpl = async () => ({ accessToken: "N", refreshToken: "RT2", expiresAt: now + 3_600_000 });
+    expect(await p.getAuthHeader()).toBe("Bearer N");
+    expect(await p.getAuthHeader()).toBe("Bearer N");
+    expect(store.tokens?.accessToken).toBe("N");
   });
 });
