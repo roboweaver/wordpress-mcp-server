@@ -9,7 +9,7 @@ import type { HttpPost } from "./oauth.js";
 import { MemoryTokenStore, type StoredTokens } from "./token-store.js";
 import { markLoggedOut, isLoggedOut, writeLastLaunch } from "./login-state.js";
 import {
-  AutoLoginManager, assessTokens, runLoginTool, guiOpenBrowser, validateOpenUrl, PENDING_STATUSES, STARTUP_REFRESH_GRACE_MS,
+  AutoLoginManager, assessTokens, confirmWithClient, runLoginTool, guiOpenBrowser, validateOpenUrl, PENDING_STATUSES, STARTUP_REFRESH_GRACE_MS,
   type AutoLoginDeps,
 } from "./auto-login.js";
 const NOW = 10_000_000_000;
@@ -294,7 +294,19 @@ describe("reason messages", () => {
     const r = await s.make().requestLogin("tool");
     expect(r.message).toMatch(/logged out .*logout command/);
     expect(r.message).toMatch(/will not open a login page by itself/);
-    expect(r.message).toMatch(/login tool/);
+    expect(r.message).toMatch(/node .* login/);
+    expect(r.message).toMatch(/Ask the user whether/);
+    expect(r.message).not.toMatch(/use the login tool/i);
+    noSecrets(r.message);
+  });
+  it("disabled tells the model to ask the user, not to call the login tool", async () => {
+    const s = await setup({ oauthAutoLogin: false });
+    const r = await s.make().requestLogin("tool");
+    expect(r.status).toBe("disabled");
+    expect(r.message).toMatch(/user turned automatic WordPress login off/);
+    expect(r.message).toMatch(/Ask the user whether/);
+    expect(r.message).toMatch(/Do not call the login tool/);
+    expect(r.message).not.toMatch(/use the login tool/i);
     expect(r.message).toMatch(/node .* login/);
     noSecrets(r.message);
   });
@@ -589,5 +601,109 @@ describe("login tool: review findings (single flight, return cap, force confirma
     const confirmOverride = vi.fn(async () => false);
     expect((await s.make({ confirmOverride }).loginNow({ force: true })).status).toBe("opened");
     expect(confirmOverride).not.toHaveBeenCalled();
+  });
+});
+
+describe("busy and confirming states", () => {
+  it("a busy call with no confirmation outstanding gets a neutral starting reply, not confirming", async () => {
+    const s = await setup();
+    let release!: () => void;
+    const m = s.make({ discover: () => new Promise((r) => { release = () => r({ authorize: `${s.config.siteUrl}/a/`, token: `${s.config.siteUrl}/t/` }); }) });
+    const first = m.loginNow();
+    const second = await m.requestLogin("tool");
+    expect(second.status).toBe("starting");
+    expect(second.message).not.toMatch(/confirm/);
+    await vi.waitFor(() => expect(release).toBeTypeOf("function"));
+    release();
+    await first;
+  });
+  it("loginNow cap reports starting when no confirmation is outstanding", async () => {
+    const s = await setup();
+    const m = s.make({ launchWaitMs: 50, loginRequired: () => new Promise<boolean>(() => undefined) });
+    s.store.tokens = { accessToken: "AT", expiresAt: NOW + 3_600_000 };
+    const r = await m.loginNow();
+    expect(r.status).toBe("starting");
+  });
+  it("busy status is confirming only while confirmOverride is pending, and not after a decline", async () => {
+    const s = await setup();
+    await markLoggedOut(s.config.siteUrl, dir);
+    let release!: (v: boolean) => void;
+    const m = s.make({ confirmOverride: () => new Promise<boolean>((r) => { release = r; }) });
+    const tool = m.loginNow();
+    await vi.waitFor(() => expect(release).toBeTypeOf("function"));
+    expect((await m.requestLogin("tool")).status).toBe("confirming");
+    release(false);
+    expect((await tool).status).toBe("declined");
+  });
+});
+describe("fail closed when the client cannot confirm", () => {
+  it("confirmOverride 'unavailable' blocks the login, opens nothing and says not to retry", async () => {
+    const s = await setup();
+    await markLoggedOut(s.config.siteUrl, dir);
+    const r = await s.make({ confirmOverride: async () => "unavailable" }).loginNow();
+    expect(r.status).toBe("declined");
+    expect(s.opened).toHaveLength(0);
+    expect(r.message).toMatch(/Do not retry/);
+    expect(r.message).toMatch(/node .* login/);
+    expect(r.message).not.toMatch(/https?:\/\//);
+    expect(await isLoggedOut(s.config.siteUrl, dir)).toBe(true);
+  });
+  it("unavailable also blocks force on a logged-in session", async () => {
+    const s = await setup();
+    s.store.tokens = { accessToken: "AT", expiresAt: NOW + 3_600_000 };
+    const r = await s.make({ confirmOverride: async () => "unavailable" }).loginNow({ force: true });
+    expect(r.status).toBe("declined");
+    expect(s.opened).toHaveLength(0);
+  });
+});
+describe("confirmWithClient", () => {
+  const mk = (cap: { form?: object; url?: object } | undefined, ask: () => Promise<{ action: string }>, env: Record<string, string> = {}) => {
+    const logs: string[] = [];
+    const ask2 = vi.fn(ask);
+    return { logs, ask: ask2, run: (kind: "override" | "force" = "force") => confirmWithClient({ capability: () => cap, ask: ask2, env, log: (l) => logs.push(l) }, kind) };
+  };
+  it("no elicitation declared: unavailable, never asks, logs it", async () => {
+    const c = mk(undefined, async () => ({ action: "accept" }));
+    expect(await c.run()).toBe("unavailable");
+    expect(c.ask).not.toHaveBeenCalled();
+    expect(c.logs).toEqual([expect.stringMatching(/unavailable.*login blocked/)]);
+  });
+  it("url-only elicitation: unavailable", async () => {
+    const c = mk({ url: {} }, async () => ({ action: "accept" }));
+    expect(await c.run("override")).toBe("unavailable");
+    expect(c.ask).not.toHaveBeenCalled();
+  });
+  it("WP_MCP_LOGIN_NO_CONFIRM=true lets a client without form elicitation proceed, and logs it", async () => {
+    const c = mk(undefined, async () => ({ action: "accept" }), { WP_MCP_LOGIN_NO_CONFIRM: "true" });
+    expect(await c.run()).toBe(true);
+    expect(c.logs[0]).toMatch(/skipped.*WP_MCP_LOGIN_NO_CONFIRM/);
+    const other = mk({ url: {} }, async () => ({ action: "accept" }), { WP_MCP_LOGIN_NO_CONFIRM: "yes" });
+    expect(await other.run()).toBe("unavailable");
+  });
+  it("form declared: asks, and logs asked then accepted", async () => {
+    const c = mk({ form: {} }, async () => ({ action: "accept" }));
+    expect(await c.run()).toBe(true);
+    expect(c.logs).toEqual(["Login confirmation (force): asked", "Login confirmation (force): accepted"]);
+  });
+  it("an empty capability object counts as form support", async () => {
+    const c = mk({}, async () => ({ action: "accept" }));
+    expect(await c.run()).toBe(true);
+  });
+  it("logs declined and cancelled, and returns false", async () => {
+    const d = mk({ form: {} }, async () => ({ action: "decline" }));
+    expect(await d.run("override")).toBe(false);
+    expect(d.logs[1]).toBe("Login confirmation (override): declined");
+    const x = mk({ form: {} }, async () => ({ action: "cancel" }));
+    expect(await x.run()).toBe(false);
+    expect(x.logs[1]).toMatch(/cancelled/);
+  });
+  it("logs timed out and failed, returns false, and logs no secrets", async () => {
+    const t = mk({ form: {} }, async () => { throw new Error("Request timed out"); });
+    expect(await t.run()).toBe(false);
+    expect(t.logs[1]).toBe("Login confirmation (force): timed out");
+    const f = mk({ form: {} }, async () => { throw new Error("boom https://x.example/?code=abc"); });
+    expect(await f.run()).toBe(false);
+    expect(f.logs[1]).toBe("Login confirmation (force): failed");
+    for (const l of [...t.logs, ...f.logs]) expect(l).not.toMatch(/https?:|code=/);
   });
 });

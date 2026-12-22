@@ -7,9 +7,9 @@ import { createWPRequester } from "./wp-client.js";
 import { AppPasswordProvider, AutoLoginProvider, OAuthProvider, type AuthProvider } from "./auth.js";
 import { KeychainTokenStore } from "./token-store.js";
 import { runLogin, runLogout, systemOpenBrowser } from "./login.js";
-import { AutoLoginManager, guiOpenBrowser, runLoginTool } from "./auto-login.js";
+import { AutoLoginManager, confirmWithClient, guiOpenBrowser, runLoginTool } from "./auto-login.js";
 import { toolError } from "./tool-errors.js";
-import { initLogger, logLine } from "./logger.js";
+import { fatalStackLine, initLogger, logLine } from "./logger.js";
 import { clearLoggedOut, markLoggedOut } from "./login-state.js";
 import { randomUUID } from "node:crypto";
 
@@ -1815,27 +1815,26 @@ async function main() {
       config,
       store,
       loginRequired: () => oauth.isLoginRequired(),
-      // Form elicitation, only when the tool would override a logout or WP_OAUTH_AUTO_LOGIN=false. Clients that do
-      // not declare it proceed: the approval page in the browser is still a human step.
-      confirmOverride: async (kind) => {
-        const e = server.server.getClientCapabilities()?.elicitation;
-        if (!e || (e.form === undefined && e.url !== undefined)) return true;
-        try {
-          const r = await server.server.elicitInput(
-            {
-              mode: "form",
-              message: kind === "force"
-                ? "A tool asked to open the WordPress login page again although you are already logged in. Open it?"
-                : "A tool asked to open the WordPress login page, although you logged out or turned automatic login off. Open it?",
-              requestedSchema: { type: "object", properties: {} },
-            },
-            { timeout: 60000 }
-          );
-          return r.action === "accept";
-        } catch {
-          return false;
-        }
-      },
+      // Form elicitation confirms overriding a logout, WP_OAUTH_AUTO_LOGIN=false or `force`. Fails closed when the
+      // client cannot show a form (see confirmWithClient); WP_MCP_LOGIN_NO_CONFIRM=true opts out.
+      confirmOverride: (kind) =>
+        confirmWithClient(
+          {
+            capability: () => server.server.getClientCapabilities()?.elicitation,
+            ask: (k) =>
+              server.server.elicitInput(
+                {
+                  mode: "form",
+                  message: k === "force"
+                    ? "A tool asked to open the WordPress login page again although you are already logged in. Open it?"
+                    : "A tool asked to open the WordPress login page, although you logged out or turned automatic login off. Open it?",
+                  requestedSchema: { type: "object", properties: {} },
+                },
+                { timeout: 60000 }
+              ),
+          },
+          kind
+        ),
       log: (line) => logLine(line),
       openBrowser: (url) => guiOpenBrowser(url, config),
       // URL-mode elicitation fallback: only when the client declared support for it.
@@ -1881,5 +1880,6 @@ async function main() {
 }
 main().catch((error) => {
   logLine("Fatal error in main():", error);
+  logLine(fatalStackLine(error));
   process.exit(1);
 });

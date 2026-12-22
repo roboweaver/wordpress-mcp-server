@@ -82,11 +82,19 @@ function loginCommand(): string {
   const script = process.argv[1] ? resolve(process.argv[1]) : "<path>/build/index.js";
   return `node ${script} login`;
 }
+/** Reply when the client cannot show a confirmation, so the login tool fails closed. Contains no URL. */
+export function unconfirmableMessage(): string {
+  return (
+    "The WordPress login was not started: this action needs the user's confirmation and the MCP client cannot ask for it. " +
+    `Do not retry. Tell the user to sign in themselves by running: ${loginCommand()}`
+  );
+}
 function messageFor(status: AutoLoginStatus): string | undefined {
   switch (status) {
     case "opened":
-    case "starting":
       return "A WordPress login page was opened in your browser. Approve it, then retry this request.";
+    case "starting":
+      return "A WordPress login is being started. If a login page opens in your browser, approve it, then retry this request shortly.";
     case "pending-elsewhere":
       return "Another WordPress login is already in progress (started by another session). Approve it, then retry this request.";
     case "cooldown":
@@ -99,13 +107,15 @@ function messageFor(status: AutoLoginStatus): string | undefined {
       return "You are logged in to WordPress now. Retry this request.";
     case "logged-out":
       return (
-        "You logged out of this WordPress site with the logout command, so the server will not open a login page by itself. " +
-        `To sign in again, use the login tool, or run: ${loginCommand()}`
+        "The user logged out of this WordPress site with the logout command, so the server will not open a login page by itself. " +
+        "Do not call the login tool to undo that. Ask the user whether they want to sign in again; " +
+        `they can run: ${loginCommand()}`
       );
     case "disabled":
       return (
-        "Automatic WordPress login is turned off (WP_OAUTH_AUTO_LOGIN=false), so no login page was opened. " +
-        `To sign in, use the login tool, or run: ${loginCommand()}`
+        "The user turned automatic WordPress login off (WP_OAUTH_AUTO_LOGIN=false), so no login page was opened. " +
+        "Do not call the login tool to work around that. Ask the user whether they want to sign in; " +
+        `they can run: ${loginCommand()}`
       );
     case "unsupported":
       return `Automatic WordPress login only works on macOS, so no login page was opened. Run in a terminal: ${loginCommand()}`;
@@ -141,10 +151,10 @@ export interface AutoLoginDeps {
    */
   loginRequired?: () => Promise<boolean>;
   /**
-   * Asked before the login tool overrides a logout or WP_OAUTH_AUTO_LOGIN=false, or logs in again with `force`. Resolves true to proceed (also when
-   * the client cannot ask), false when the user declined. Must bound its own duration.
+   * Asked before the login tool overrides a logout or WP_OAUTH_AUTO_LOGIN=false, or logs in again with `force`. Resolves true to proceed,
+   * false when the user declined, "unavailable" when the client cannot ask (fails closed). Must bound its own duration.
    */
-  confirmOverride?: (kind: "override" | "force") => Promise<boolean>;
+  confirmOverride?: (kind: "override" | "force") => Promise<boolean | "unavailable">;
 }
 class Skip extends LoginSkipped {
   constructor(readonly reason: "cooldown" | "valid") {
@@ -162,6 +172,8 @@ export class AutoLoginManager {
   private abort: AbortController | null = null;
   /** In-process single-flight guard: set synchronously before the first await of a login attempt. */
   private busy = false;
+  /** True only while confirmOverride is awaiting the user. */
+  private confirming = false;
   constructor(private readonly deps: AutoLoginDeps) {
     this.stateDir = deps.stateDir ?? defaultStateDir();
     this.cooldownMs = deps.cooldownMs ?? COOLDOWN_MS;
@@ -206,9 +218,13 @@ export class AutoLoginManager {
     if (assessTokens(tokens, this.now(), { hasEndpointOverrides: this.hasEndpointOverrides }) !== "dead") return null;
     return this.requestLogin("startup");
   }
+  /** Status for a call that hit the busy guard with no launch pending: confirming only while a confirmation is outstanding. */
+  private busyStatus(): AutoLoginStatus {
+    return this.confirming ? "confirming" : "starting";
+  }
   /** Starts a login in the background and waits only for the launch decision (capped at launchWaitMs). */
   async requestLogin(reason: "startup" | "tool"): Promise<AutoLoginResult> {
-    if (this.busy || this.pending) return this.result(this.pending?.status ?? "confirming");
+    if (this.busy || this.pending) return this.result(this.pending?.status ?? this.busyStatus());
     this.busy = true;
     try {
       const blocked = await this.gate();
@@ -234,11 +250,11 @@ export class AutoLoginManager {
       return { status: "disabled", message: "Login applies to WP_AUTH_METHOD=oauth only; this server uses an application password." };
     }
     if (!this.isDarwin()) return this.result("unsupported");
-    if (this.busy || this.pending) return this.result(this.pending?.status ?? "confirming");
+    if (this.busy || this.pending) return this.result(this.pending?.status ?? this.busyStatus());
     this.busy = true;
     const run = this.loginNowGuarded(opts).finally(() => { this.busy = false; });
     let timer: NodeJS.Timeout | undefined;
-    const capped = new Promise<AutoLoginResult>((r) => { timer = setTimeout(() => r(this.result("confirming")), this.launchWaitMs); });
+    const capped = new Promise<AutoLoginResult>((r) => { timer = setTimeout(() => r(this.result(this.busyStatus())), this.launchWaitMs); });
     // If the cap wins, a later failure of the background run is logged instead of becoming an unhandled rejection.
     run.catch((e: unknown) => this.log(`Login did not start: ${e instanceof Error ? e.message : "unknown error"}`));
     try {
@@ -266,12 +282,16 @@ export class AutoLoginManager {
     if ((overrides || (opts.force && loggedIn)) && this.deps.confirmOverride) {
       const early = this.now();
       if (this.lastAttemptAt !== null && early - this.lastAttemptAt < MIN_EXPLICIT_INTERVAL_MS) return this.result("cooldown");
-      let ok = false;
+      let ok: boolean | "unavailable" = false;
+      this.confirming = true;
       try {
         ok = await this.deps.confirmOverride(overrides ? "override" : "force");
       } catch {
         ok = false;
+      } finally {
+        this.confirming = false;
       }
+      if (ok === "unavailable") return { status: "declined", message: unconfirmableMessage() };
       if (!ok) return this.result("declined");
     }
     const now = this.now();
@@ -382,5 +402,47 @@ export async function runLoginTool(
   } catch (e) {
     logErr("Login tool failed:", e instanceof Error ? e.message : "unknown error");
     return loginToolFailed();
+  }
+}
+
+export interface ConfirmDeps {
+  /** The elicitation capability the client declared at initialize, if any. */
+  capability: () => { form?: object; url?: object } | undefined;
+  /** Shows a form confirmation; resolves the user's action. Rejects on timeout or transport error. */
+  ask: (kind: "override" | "force") => Promise<{ action: string }>;
+  env?: Record<string, string | undefined>;
+  log?: (line: string) => void;
+}
+/**
+ * Confirmation for the login tool overriding a logout, WP_OAUTH_AUTO_LOGIN=false or an existing login (`force`).
+ * Fails closed: a client that does not declare form elicitation (none, or url-only) gets "unavailable" and no login
+ * opens, unless WP_MCP_LOGIN_NO_CONFIRM=true is set. Logs the outcome (no URLs, no secrets).
+ */
+export async function confirmWithClient(d: ConfirmDeps, kind: "override" | "force"): Promise<boolean | "unavailable"> {
+  const log = d.log ?? ((l: string) => logLine(l));
+  const env = d.env ?? process.env;
+  const e = d.capability();
+  if (!e || e.form === undefined) {
+    // An empty capability object ({}) means form support by the MCP convention; url-only does not.
+    if (e && Object.keys(e).length === 0) {
+      // fall through to ask
+    } else if (env.WP_MCP_LOGIN_NO_CONFIRM?.trim().toLowerCase() === "true") {
+      log(`Login confirmation (${kind}): skipped, client cannot ask and WP_MCP_LOGIN_NO_CONFIRM=true`);
+      return true;
+    } else {
+      log(`Login confirmation (${kind}): unavailable, client does not declare form elicitation; login blocked`);
+      return "unavailable";
+    }
+  }
+  log(`Login confirmation (${kind}): asked`);
+  try {
+    const r = await d.ask(kind);
+    const outcome = r.action === "accept" ? "accepted" : r.action === "decline" ? "declined" : "cancelled";
+    log(`Login confirmation (${kind}): ${outcome}`);
+    return r.action === "accept";
+  } catch (err) {
+    const m = err instanceof Error ? err.message : "";
+    log(`Login confirmation (${kind}): ${/time.?d? ?out/i.test(m) ? "timed out" : "failed"}`);
+    return false;
   }
 }
