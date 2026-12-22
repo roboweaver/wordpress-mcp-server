@@ -104,10 +104,12 @@ const EXPIRY_SKEW_MS = 60_000;
 export const TOKEN_CACHE_TTL_MS = 5_000;
 // Longest legitimate lock hold: one token POST (30 s timeout) plus up to three Keychain calls (10 s timeout each,
 // see token-store.ts), about 60 s. Discovery runs before the lock is taken.
-// Waiters wait longer than that (90 s) so they outlast a working holder; a lock is stale after 120 s, so after a
-// crashed holder refreshes fail for at most 2 minutes.
-const LOCK_STALE_MS = 120_000;
-const LOCK_WAIT_MS = 90_000;
+// A waiter gives up after 45 s on purpose, before a typical ~60 s MCP client request timeout, so the client does not
+// abandon the call. It returns the "busy, try again" error (which does not latch login-required), and the holder's
+// refresh still completes for the next call. The stale threshold (120 s) stays above the longest legitimate hold
+// (about 60 s), so a working holder is never taken over; after a crashed holder refreshes fail for at most 2 minutes.
+export const LOCK_STALE_MS = 120_000;
+export const LOCK_WAIT_MS = 45_000;
 const RETRYABLE_REFRESH_MESSAGE = "Could not refresh the WordPress login (temporary failure). Try again shortly.";
 const PERSIST_WARNING =
   "Warning: could not save the refreshed WordPress login tokens to the Keychain. They are kept in memory for this process only; run the login command again if this persists.";
