@@ -44,16 +44,16 @@ jobs:
           cat SHA256SUMS
       - name: Smoke-test npx install and MCP initialize
         run: |
-          TGZ="$PWD/dist/wordpress-mcp-server-${VERSION}.tgz"
           SMOKE="$(mktemp -d)"
+          cp "dist/wordpress-mcp-server-${VERSION}.tgz" "$SMOKE/"
           cd "$SMOKE"
           # No site is contacted: startup makes no network call, and auto-login is off.
           export HOME="$SMOKE/home" WP_SITE_URL=https://example.invalid \
             WP_OAUTH_CLIENT_ID=https://example.invalid/client WP_OAUTH_AUTO_LOGIN=false WP_MCP_LOG_FILE=off
           mkdir -p "$HOME"
-          TGZ="$TGZ" node --input-type=module -e '
+          node --input-type=module -e '
             import { spawn } from "node:child_process";
-            const p = spawn("npx", ["-y", "file:" + process.env.TGZ], { stdio: ["pipe", "pipe", "inherit"] });
+            const p = spawn("npx", ["-y", "./wordpress-mcp-server-" + process.env.VERSION + ".tgz"], { stdio: ["pipe", "pipe", "inherit"] });
             const timer = setTimeout(() => { console.error("no initialize reply in 120 s"); p.kill(); process.exit(1); }, 120000);
             let buf = "";
             p.stdout.on("data", (d) => {
