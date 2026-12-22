@@ -261,7 +261,7 @@ Unit tests cover target validation / SSRF guard (`validateTarget`), configuratio
 The plugin is versioned and released in [roboweaver/accuweaver-mcp-auth](https://github.com/roboweaver/accuweaver-mcp-auth); see its README.
 
 ## Releasing the server
-Set `version` in `package.json`, merge, then push a tag `vX.Y.Z` that matches it. The Release workflow builds, tests, and publishes `wordpress-mcp-server-X.Y.Z.tar.gz`, a version-less `wordpress-mcp-server.tar.gz`, and `SHA256SUMS`. It fails if the tag and `package.json` version differ.
+Set `version` in `package.json`, merge, then push a tag `vX.Y.Z` that matches it. The Release workflow builds and tests, packs the package with `npm pack`, smoke-tests it with `npx -y` and an MCP initialize request, then publishes `wordpress-mcp-server-X.Y.Z.tgz`, a version-less `wordpress-mcp-server.tgz`, and `SHA256SUMS`. It fails if the tag and `package.json` version differ.
 ## License
 
 This project is licensed under the ISC License.
