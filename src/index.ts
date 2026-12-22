@@ -7,7 +7,7 @@ import { createWPRequester } from "./wp-client.js";
 import { AppPasswordProvider, AutoLoginProvider, OAuthProvider, type AuthProvider } from "./auth.js";
 import { KeychainTokenStore } from "./token-store.js";
 import { runLogin, runLogout, systemOpenBrowser } from "./login.js";
-import { AutoLoginManager, guiOpenBrowser } from "./auto-login.js";
+import { AutoLoginManager, guiOpenBrowser, runLoginTool } from "./auto-login.js";
 import { clearLoggedOut, markLoggedOut } from "./login-state.js";
 import { randomUUID } from "node:crypto";
 
@@ -193,12 +193,7 @@ server.tool(
     if (!loginManager) {
       return { content: [{ type: "text", text: "Login is not needed: this server uses an application password (WP_AUTH_METHOD=app-password)." }] };
     }
-    try {
-      const r = await loginManager.loginNow({ force });
-      return { content: [{ type: "text", text: r.message ?? "The WordPress login could not be started. See the server log on stderr." }] };
-    } catch {
-      return { content: [{ type: "text", text: "The WordPress login could not be started. See the server log on stderr." }] };
-    }
+    return { content: [{ type: "text", text: await runLoginTool(loginManager, force) }] };
   }
 );
 // ================ USER TOOLS ================
@@ -2014,9 +2009,30 @@ async function main() {
     auth = new AppPasswordProvider(config);
   } else {
     const store = new KeychainTokenStore(config.siteUrl);
+    const oauth = new OAuthProvider({ config, store });
     manager = new AutoLoginManager({
       config,
       store,
+      loginRequired: () => oauth.isLoginRequired(),
+      // Form elicitation, only when the tool would override a logout or WP_OAUTH_AUTO_LOGIN=false. Clients that do
+      // not declare it proceed: the approval page in the browser is still a human step.
+      confirmOverride: async () => {
+        const e = server.server.getClientCapabilities()?.elicitation;
+        if (!e || (e.form === undefined && e.url !== undefined)) return true;
+        try {
+          const r = await server.server.elicitInput(
+            {
+              mode: "form",
+              message: "A tool asked to open the WordPress login page, although you logged out or turned automatic login off. Open it?",
+              requestedSchema: { type: "object", properties: {} },
+            },
+            { timeout: 60000 }
+          );
+          return r.action === "accept";
+        } catch {
+          return false;
+        }
+      },
       log: (line) => console.error(line),
       openBrowser: (url) => guiOpenBrowser(url, config),
       // URL-mode elicitation fallback: only when the client declared support for it.
@@ -2038,7 +2054,6 @@ async function main() {
       },
     });
     loginManager = manager;
-    const oauth = new OAuthProvider({ config, store });
     // Always wrapped: the manager supplies the reason message when automatic login is off or blocked.
     auth = new AutoLoginProvider(oauth, manager);
   }

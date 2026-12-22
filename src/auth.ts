@@ -157,6 +157,17 @@ export class OAuthProvider implements AuthProvider {
     this.unsaved = null; // a new login or another process stored newer tokens
     return stored;
   }
+  /**
+   * True when only a new login can help: no tokens, or the server rejected the current access token or refresh token
+   * and no other usable refresh path remains. Local state only; makes no network call.
+   */
+  async isLoginRequired(): Promise<boolean> {
+    const tokens = await this.loadTokens();
+    if (!tokens) return true;
+    const refreshDead = !tokens.refreshToken || tokens.refreshToken === this.failedRefreshToken;
+    if (!refreshDead) return false;
+    return tokens.accessToken === this.rejectedAccessToken || !this.isFresh(tokens);
+  }
   async getAuthHeader(): Promise<string> {
     const tokens = await this.loadTokens();
     if (!tokens) throw new LoginRequiredError();

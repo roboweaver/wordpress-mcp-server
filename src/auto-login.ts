@@ -66,6 +66,7 @@ export type AutoLoginStatus =
   | "disabled"
   | "unsupported"
   | "logged-in"
+  | "declined"
   | "logged-out";
 export interface AutoLoginResult {
   status: AutoLoginStatus;
@@ -74,7 +75,7 @@ export interface AutoLoginResult {
 }
 export const PENDING_STATUSES: readonly AutoLoginStatus[] = ["opened", "starting", "pending-elsewhere", "cooldown", "no-browser", "valid"];
 /** Statuses where no login was started and the message explains why. */
-export const BLOCKED_STATUSES: readonly AutoLoginStatus[] = ["disabled", "unsupported", "logged-out", "failed"];
+export const BLOCKED_STATUSES: readonly AutoLoginStatus[] = ["disabled", "unsupported", "logged-out", "declined", "failed"];
 function loginCommand(): string {
   const script = process.argv[1] ? resolve(process.argv[1]) : "<path>/build/index.js";
   return `node ${script} login`;
@@ -104,6 +105,8 @@ function messageFor(status: AutoLoginStatus): string | undefined {
       );
     case "unsupported":
       return `Automatic WordPress login only works on macOS, so no login page was opened. Run in a terminal: ${loginCommand()}`;
+    case "declined":
+      return "The user did not confirm the WordPress login, so no login page was opened. Do not retry unless the user asks to log in.";
     case "failed":
       return `The WordPress login could not be started (see the server log on stderr). Try the login tool again, or run: ${loginCommand()}`;
     default:
@@ -128,6 +131,16 @@ export interface AutoLoginDeps {
   now?: () => number;
   /** Fallback used only when the browser could not be opened during a tool call. Must bound its own duration. */
   elicit?: (url: string) => Promise<void>;
+  /**
+   * True when the server rejected the stored credentials (a 401 on the access token or a revoked refresh token) even
+   * though they look usable locally. Lets the login tool start a login without `force`.
+   */
+  loginRequired?: () => Promise<boolean>;
+  /**
+   * Asked before the login tool overrides a logout or WP_OAUTH_AUTO_LOGIN=false. Resolves true to proceed (also when
+   * the client cannot ask), false when the user declined. Must bound its own duration.
+   */
+  confirmOverride?: () => Promise<boolean>;
 }
 class Skip extends LoginSkipped {
   constructor(readonly reason: "cooldown" | "valid") {
@@ -213,17 +226,36 @@ export class AutoLoginManager {
     const tokens = await this.loadTokens();
     if (
       !opts.force &&
-      assessTokens(tokens, this.now(), { hasEndpointOverrides: this.hasEndpointOverrides }) !== "dead"
+      assessTokens(tokens, this.now(), { hasEndpointOverrides: this.hasEndpointOverrides }) !== "dead" &&
+      !(await this.serverRejectedTokens())
     ) {
       return {
         status: "logged-in",
         message: "Already logged in to WordPress, so no login page was opened. Set force to true only if the user wants to log in again.",
       };
     }
+    // The tool may override the user's logout or the auto-login opt-out; ask first when the client can be asked.
+    const overrides = !config.oauthAutoLogin || (await isLoggedOut(config.siteUrl, this.stateDir));
+    if (overrides && this.deps.confirmOverride) {
+      let ok = false;
+      try {
+        ok = await this.deps.confirmOverride();
+      } catch {
+        ok = false;
+      }
+      if (!ok) return this.result("declined");
+    }
     const now = this.now();
     if (this.lastAttemptAt !== null && now - this.lastAttemptAt < MIN_EXPLICIT_INTERVAL_MS) return this.result("cooldown");
     this.lastAttemptAt = now;
     return this.launch("explicit", tokens?.accessToken, MIN_EXPLICIT_INTERVAL_MS);
+  }
+  private async serverRejectedTokens(): Promise<boolean> {
+    try {
+      return (await this.deps.loginRequired?.()) === true;
+    } catch {
+      return false;
+    }
   }
   cancel(): void {
     this.abort?.abort();
@@ -305,5 +337,21 @@ export class AutoLoginManager {
       clearTimeout(timer);
       return this.result(s);
     });
+  }
+}
+
+const LOGIN_TOOL_FAILED = "The WordPress login could not be started. See the server log on stderr.";
+/** Body of the login tool. Logs a sanitized line (message only, never tokens, codes or URLs) when the login fails to start. */
+export async function runLoginTool(
+  manager: Pick<AutoLoginManager, "loginNow">,
+  force: boolean,
+  logErr: (...args: unknown[]) => void = console.error
+): Promise<string> {
+  try {
+    const r = await manager.loginNow({ force });
+    return r.message ?? LOGIN_TOOL_FAILED;
+  } catch (e) {
+    logErr("Login tool failed:", e instanceof Error ? e.message : "unknown error");
+    return LOGIN_TOOL_FAILED;
   }
 }

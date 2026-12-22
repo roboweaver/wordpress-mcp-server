@@ -9,7 +9,7 @@ import type { HttpPost } from "./oauth.js";
 import { MemoryTokenStore, type StoredTokens } from "./token-store.js";
 import { markLoggedOut, isLoggedOut, writeLastLaunch } from "./login-state.js";
 import {
-  AutoLoginManager, assessTokens, guiOpenBrowser, validateOpenUrl, PENDING_STATUSES, STARTUP_REFRESH_GRACE_MS,
+  AutoLoginManager, assessTokens, runLoginTool, guiOpenBrowser, validateOpenUrl, PENDING_STATUSES, STARTUP_REFRESH_GRACE_MS,
   type AutoLoginDeps,
 } from "./auto-login.js";
 const NOW = 10_000_000_000;
@@ -448,5 +448,72 @@ describe("secrets", () => {
     const text = [...s.logs, r?.message ?? ""].join("\n");
     for (const secret of ["AT-OLD-SECRET", "RT-OLD-SECRET", "AT-NEW", "thecode-SECRET"]) expect(text).not.toContain(secret);
     expect(r?.message).not.toMatch(/https?:\/\//);
+  });
+});
+
+describe("login tool: server-rejected credentials (finding 1)", () => {
+  it("starts a login without force when the server rejected a locally valid token", async () => {
+    const s = await setup();
+    s.store.tokens = { accessToken: "AT", refreshToken: "RT", expiresAt: NOW + 3_600_000 };
+    const r = await s.make({ loginRequired: async () => true }).loginNow();
+    expect(r.status).toBe("opened");
+    expect(s.opened).toHaveLength(1);
+  });
+  it("still says already logged in when the token is genuinely usable", async () => {
+    const s = await setup();
+    s.store.tokens = { accessToken: "AT", expiresAt: NOW + 3_600_000 };
+    const r = await s.make({ loginRequired: async () => false }).loginNow();
+    expect(r.status).toBe("logged-in");
+    expect(s.opened).toHaveLength(0);
+  });
+  it("a throwing loginRequired is treated as not required", async () => {
+    const s = await setup();
+    s.store.tokens = { accessToken: "AT", expiresAt: NOW + 3_600_000 };
+    const r = await s.make({ loginRequired: async () => { throw new Error("x"); } }).loginNow();
+    expect(r.status).toBe("logged-in");
+  });
+});
+describe("login tool: confirmation before overriding a logout (finding 2)", () => {
+  it("declined confirmation opens nothing", async () => {
+    const s = await setup();
+    await markLoggedOut(s.config.siteUrl, dir);
+    const confirmOverride = vi.fn(async () => false);
+    const r = await s.make({ confirmOverride }).loginNow();
+    expect(r.status).toBe("declined");
+    expect(confirmOverride).toHaveBeenCalledTimes(1);
+    expect(s.opened).toHaveLength(0);
+    expect(await portFree(s.port)).toBe(true);
+  });
+  it("a throwing confirmation counts as declined", async () => {
+    const s = await setup({ oauthAutoLogin: false });
+    const r = await s.make({ confirmOverride: async () => { throw new Error("x"); } }).loginNow();
+    expect(r.status).toBe("declined");
+    expect(s.opened).toHaveLength(0);
+  });
+  it("accepted confirmation opens the login after a logout", async () => {
+    const s = await setup();
+    await markLoggedOut(s.config.siteUrl, dir);
+    expect((await s.make({ confirmOverride: async () => true }).loginNow()).status).toBe("opened");
+    expect(s.opened).toHaveLength(1);
+  });
+  it("is not asked when nothing is overridden (no logout marker, auto login on)", async () => {
+    const s = await setup();
+    const confirmOverride = vi.fn(async () => false);
+    expect((await s.make({ confirmOverride }).loginNow()).status).toBe("opened");
+    expect(confirmOverride).not.toHaveBeenCalled();
+  });
+});
+describe("runLoginTool (finding 3)", () => {
+  it("logs a sanitized message to stderr when loginNow throws", async () => {
+    const logs: unknown[][] = [];
+    const text = await runLoginTool({ loginNow: async () => { throw new Error("boom"); } }, false, (...a) => logs.push(a));
+    expect(text).toMatch(/could not be started/);
+    expect(logs).toEqual([["Login tool failed:", "boom"]]);
+  });
+  it("logs a generic line for non-Error throws and returns the manager message otherwise", async () => {
+    const logs: unknown[][] = [];
+    await runLoginTool({ loginNow: async () => { throw "tok-secret"; } }, false, (...a) => logs.push(a));
+    expect(JSON.stringify(logs)).not.toMatch(/tok-secret/);
+    expect(await runLoginTool({ loginNow: async () => ({ status: "opened", message: "hi" }) }, true, () => {})).toBe("hi");
   });
 });
