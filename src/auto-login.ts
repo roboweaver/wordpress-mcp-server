@@ -13,6 +13,12 @@ export const COOLDOWN_MS = 120_000;
 export const LAUNCH_WAIT_MS = 15_000;
 /** An explicit login request skips the cooldown but not this minimum gap between launches (across processes). */
 export const MIN_EXPLICIT_INTERVAL_MS = 10_000;
+/**
+ * Minimum gap between confirmation prompts shown by the login tool, counted from when a prompt is shown whatever
+ * its outcome. One minute is long enough that a looping or prompt-injected model cannot turn Kiro's confirmation
+ * question into a nuisance, and short enough that a user who dismissed it by accident can ask again.
+ */
+export const MIN_PROMPT_INTERVAL_MS = 60_000;
 const EXPIRY_SKEW_MS = 60_000;
 export type TokenAssessment = "valid" | "refreshable" | "dead";
 /**
@@ -120,7 +126,7 @@ function messageFor(status: AutoLoginStatus): string | undefined {
     case "unsupported":
       return `Automatic WordPress login only works on macOS, so no login page was opened. Run in a terminal: ${loginCommand()}`;
     case "declined":
-      return "The user did not confirm the WordPress login, so no login page was opened. Do not retry unless the user asks to log in.";
+      return "The user did not confirm the WordPress login, so no login page was opened. Stop calling the login tool until the user asks you to log in.";
     case "failed":
       return `The WordPress login could not be started (see ${logLocation()}). Try the login tool again, or run: ${loginCommand()}`;
     default:
@@ -168,6 +174,8 @@ export class AutoLoginManager {
   private readonly log: (line: string) => void;
   private readonly now: () => number;
   private lastAttemptAt: number | null = null;
+  /** When the login tool last showed a confirmation prompt, whatever the outcome. */
+  private lastPromptAt: number | null = null;
   private pending: { status: AutoLoginStatus } | null = null;
   private abort: AbortController | null = null;
   /** In-process single-flight guard: set synchronously before the first await of a login attempt. */
@@ -224,11 +232,16 @@ export class AutoLoginManager {
   }
   /** Starts a login in the background and waits only for the launch decision (capped at launchWaitMs). */
   async requestLogin(reason: "startup" | "tool"): Promise<AutoLoginResult> {
-    if (this.busy || this.pending) return this.result(this.pending?.status ?? this.busyStatus());
+    // A real in-flight login or confirmation is reported as such. Otherwise the cheap gate runs before the busy guard,
+    // so a blocked login is reported as blocked, not as "being started" by a parallel call that is only checking the gate.
+    if (this.pending || this.confirming) return this.result(this.pending?.status ?? this.busyStatus());
+    const blocked = await this.gate();
+    if (blocked) return blocked;
+    // State may have changed while the gate awaited, so re-read it through a widened type.
+    const racing = this.pending as { status: AutoLoginStatus } | null;
+    if (this.busy || racing) return this.result(racing?.status ?? this.busyStatus());
     this.busy = true;
     try {
-      const blocked = await this.gate();
-      if (blocked) return blocked;
       const now = this.now();
       if (this.lastAttemptAt !== null && now - this.lastAttemptAt < this.cooldownMs) return this.result("cooldown");
       this.lastAttemptAt = now;
@@ -282,6 +295,14 @@ export class AutoLoginManager {
     if ((overrides || (opts.force && loggedIn)) && this.deps.confirmOverride) {
       const early = this.now();
       if (this.lastAttemptAt !== null && early - this.lastAttemptAt < MIN_EXPLICIT_INTERVAL_MS) return this.result("cooldown");
+      if (this.lastPromptAt !== null && early - this.lastPromptAt < MIN_PROMPT_INTERVAL_MS) {
+        this.log(`Login confirmation not shown again: last prompt was ${Math.round((early - this.lastPromptAt) / 1000)}s ago (minimum ${MIN_PROMPT_INTERVAL_MS / 1000}s).`);
+        return {
+          status: "declined",
+          message: "The WordPress login was not started and the user was not asked again, because a confirmation was shown a moment ago. Stop calling the login tool until the user asks you to log in.",
+        };
+      }
+      this.lastPromptAt = early;
       let ok: boolean | "unavailable" = false;
       this.confirming = true;
       try {
@@ -291,8 +312,14 @@ export class AutoLoginManager {
       } finally {
         this.confirming = false;
       }
-      if (ok === "unavailable") return { status: "declined", message: unconfirmableMessage() };
-      if (!ok) return this.result("declined");
+      if (ok === "unavailable") {
+        this.log("Login confirmation unavailable: the client cannot ask the user.");
+        return { status: "declined", message: unconfirmableMessage() };
+      }
+      if (!ok) {
+        this.log("Login confirmation declined or cancelled.");
+        return this.result("declined");
+      }
     }
     const now = this.now();
     if (this.lastAttemptAt !== null && now - this.lastAttemptAt < MIN_EXPLICIT_INTERVAL_MS) return this.result("cooldown");

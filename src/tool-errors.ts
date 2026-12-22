@@ -17,8 +17,8 @@ export function toolError(prefix: string, error: unknown): ToolErrorResult {
   if (error instanceof WPApiError && error.isPermissionDenied) {
     const detail = [error.status && error.status !== 200 ? `status ${error.status}` : null, error.code].filter(Boolean).join(", ");
     const hint =
-      error.endpoint === "users"
-        ? "Managing or listing users in this context needs the opt-in `users` scope (add it to WP_OAUTH_SCOPE and log in again) and a WordPress role that allows it."
+      error.endpoint === "users" && (error.hidden || (error.status === 403 && error.code === "rest_forbidden_context"))
+        ? "Listing users with context=edit needs the opt-in `users` scope (add it to WP_OAUTH_SCOPE and log in again) and a WordPress role that allows it."
         : "The logged-in WordPress user or the granted OAuth scope does not allow this action.";
     text = `${prefix}: ${error.status === 401 ? "not authorized" : "permission denied"}${detail ? ` (${detail})` : ""}. ${error.message} ${hint}`;
   } else {

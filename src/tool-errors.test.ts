@@ -28,4 +28,13 @@ describe("toolError", () => {
     expect(e500.content[0].text).toBe("Error retrieving posts: WordPress API error (status 500)");
     expect(e500.isError).toBe(true);
   });
+  it("shows the users-scope hint only for 403 context refusals or hidden results, not 401 or role refusals", () => {
+    const hint = "`users` scope";
+    const t = (e: WPApiError) => toolError("Error", e).content[0].text;
+    expect(t(new WPApiError("m", 401, "rest_forbidden_context", "users"))).not.toContain(hint);
+    expect(t(new WPApiError("m", 401, "rest_forbidden_context", "users"))).toContain("not authorized");
+    expect(t(new WPApiError("m", 403, "rest_cannot_create_user", "users"))).not.toContain(hint);
+    expect(t(new WPApiError("m", 403, "rest_cannot_delete", "users"))).toContain("does not allow this action");
+    expect(t(new WPApiError("m", 200, undefined, "users", true))).toContain(hint);
+  });
 });

@@ -9,7 +9,7 @@ import type { HttpPost } from "./oauth.js";
 import { MemoryTokenStore, type StoredTokens } from "./token-store.js";
 import { markLoggedOut, isLoggedOut, writeLastLaunch } from "./login-state.js";
 import {
-  AutoLoginManager, assessTokens, confirmWithClient, runLoginTool, guiOpenBrowser, validateOpenUrl, PENDING_STATUSES, STARTUP_REFRESH_GRACE_MS,
+  AutoLoginManager, assessTokens, confirmWithClient, runLoginTool, guiOpenBrowser, validateOpenUrl, PENDING_STATUSES, STARTUP_REFRESH_GRACE_MS, MIN_PROMPT_INTERVAL_MS,
   type AutoLoginDeps,
 } from "./auto-login.js";
 const NOW = 10_000_000_000;
@@ -573,7 +573,8 @@ describe("login tool: review findings (single flight, return cap, force confirma
     release(false);
     await sleep(20);
     expect(s.opened).toHaveLength(0);
-    expect((await m.loginNow()).status).toBe("confirming");
+    // The prompt was shown a moment ago, so it is not shown again (prompt rate limit).
+    expect((await m.loginNow()).status).toBe("declined");
   });
   it("force on a logged-in session asks for confirmation; declined opens nothing", async () => {
     const s = await setup();
@@ -705,5 +706,48 @@ describe("confirmWithClient", () => {
     expect(await f.run()).toBe(false);
     expect(f.logs[1]).toBe("Login confirmation (force): failed");
     for (const l of [...t.logs, ...f.logs]) expect(l).not.toMatch(/https?:|code=/);
+  });
+});
+describe("review findings: prompt rate limit and blocked-before-busy", () => {
+  it("does not show a second confirmation within the minimum interval after a decline, and logs why", async () => {
+    const s = await setup();
+    await markLoggedOut(s.config.siteUrl, dir);
+    let t = NOW;
+    const confirmOverride = vi.fn(async () => false);
+    const m = s.make({ confirmOverride, now: () => t });
+    expect((await m.loginNow()).status).toBe("declined");
+    t += 5_000;
+    const r = await m.loginNow();
+    expect(r.status).toBe("declined");
+    expect(r.message).toMatch(/Stop calling the login tool until the user asks/);
+    expect(confirmOverride).toHaveBeenCalledTimes(1);
+    expect(s.logs.some((l) => /not shown again/.test(l))).toBe(true);
+    expect(s.logs.join("\n")).not.toMatch(/https?:\/\//);
+    t += MIN_PROMPT_INTERVAL_MS;
+    await m.loginNow();
+    expect(confirmOverride).toHaveBeenCalledTimes(2);
+  });
+  it("rate-limits prompts after an 'unavailable' result and after a throwing prompt", async () => {
+    const s = await setup();
+    await markLoggedOut(s.config.siteUrl, dir);
+    const confirmOverride = vi.fn(async () => "unavailable" as const);
+    const m = s.make({ confirmOverride });
+    expect((await m.loginNow()).status).toBe("declined");
+    expect((await m.loginNow()).status).toBe("declined");
+    expect(confirmOverride).toHaveBeenCalledTimes(1);
+    const s2 = await setup();
+    await markLoggedOut(s2.config.siteUrl, dir);
+    const throwing = vi.fn(async () => { throw new Error("x"); });
+    const m2 = s2.make({ confirmOverride: throwing });
+    await m2.loginNow();
+    await m2.loginNow();
+    expect(throwing).toHaveBeenCalledTimes(1);
+  });
+  it("a parallel call while the gate is checked reports the block, not 'starting'", async () => {
+    const s = await setup();
+    await markLoggedOut(s.config.siteUrl, dir);
+    const m = s.make();
+    const rs = await Promise.all([m.requestLogin("tool"), m.requestLogin("tool")]);
+    expect(rs.map((r) => r.status)).toEqual(["logged-out", "logged-out"]);
   });
 });
