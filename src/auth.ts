@@ -3,10 +3,11 @@ import { promises as fs } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import type { WPConfig } from "./config.js";
+import { logLine } from "./logger.js";
 import type { StoredTokens, TokenStore } from "./token-store.js";
 import { refreshTokens as defaultRefresh, EndpointError, type TokenResult } from "./oauth.js";
 import { discoverEndpoints, type Endpoints } from "./discovery.js";
-import { PENDING_STATUSES, type AutoLoginManager } from "./auto-login.js";
+import { BLOCKED_STATUSES, PENDING_STATUSES, type AutoLoginManager } from "./auto-login.js";
 
 export interface AuthProvider {
   /** Authorization header value for the next request. May throw LoginRequiredError. */
@@ -46,6 +47,8 @@ export class AutoLoginProvider implements AuthProvider {
     if (!(e instanceof LoginRequiredError) || e instanceof LoginPendingError) throw e;
     const r = await this.manager.requestLogin("tool").catch(() => null);
     if (r && PENDING_STATUSES.includes(r.status) && r.message) throw new LoginPendingError(r.message);
+    // Tell the user why no login page opened (logged out, auto login off, unsupported); the text has no secrets or URLs.
+    if (r && BLOCKED_STATUSES.includes(r.status) && r.message) throw new LoginRequiredError(r.message);
     throw e;
   }
   async getAuthHeader(): Promise<string> {
@@ -155,6 +158,17 @@ export class OAuthProvider implements AuthProvider {
     this.unsaved = null; // a new login or another process stored newer tokens
     return stored;
   }
+  /**
+   * True when only a new login can help: no tokens, or the server rejected the current access token or refresh token
+   * and no other usable refresh path remains. Local state only; makes no network call.
+   */
+  async isLoginRequired(): Promise<boolean> {
+    const tokens = await this.loadTokens();
+    if (!tokens) return true;
+    const refreshDead = !tokens.refreshToken || tokens.refreshToken === this.failedRefreshToken;
+    if (!refreshDead) return false;
+    return tokens.accessToken === this.rejectedAccessToken || !this.isFresh(tokens);
+  }
   async getAuthHeader(): Promise<string> {
     const tokens = await this.loadTokens();
     if (!tokens) throw new LoginRequiredError();
@@ -230,7 +244,7 @@ export class OAuthProvider implements AuthProvider {
       } catch {
         // The old refresh token is already rotated away, so keep the new ones for this process.
         this.unsaved = { tokens: next, replacedRefresh: refreshToken, replacedAccess: latest.accessToken };
-        console.error(PERSIST_WARNING);
+        logLine(PERSIST_WARNING);
       }
       this.rejectedAccessToken = null;
       return `Bearer ${result.accessToken}`;

@@ -7,9 +7,9 @@ import { join } from "node:path";
 import type { WPConfig } from "./config.js";
 import type { HttpPost } from "./oauth.js";
 import { MemoryTokenStore, type StoredTokens } from "./token-store.js";
-import { markLoggedOut, isLoggedOut } from "./login-state.js";
+import { markLoggedOut, isLoggedOut, writeLastLaunch } from "./login-state.js";
 import {
-  AutoLoginManager, assessTokens, guiOpenBrowser, validateOpenUrl, PENDING_STATUSES, STARTUP_REFRESH_GRACE_MS,
+  AutoLoginManager, assessTokens, confirmWithClient, runLoginTool, guiOpenBrowser, validateOpenUrl, PENDING_STATUSES, STARTUP_REFRESH_GRACE_MS, MIN_PROMPT_INTERVAL_MS,
   type AutoLoginDeps,
 } from "./auto-login.js";
 const NOW = 10_000_000_000;
@@ -271,7 +271,7 @@ describe("suppression", () => {
   });
   it("non-darwin platforms and app-password mode are skipped", async () => {
     const s = await setup();
-    expect((await s.make({ platform: "linux" }).requestLogin("tool")).status).toBe("disabled");
+    expect((await s.make({ platform: "linux" }).requestLogin("tool")).status).toBe("unsupported");
     const p = await setup({ authMethod: "app-password" });
     expect((await p.make().requestLogin("tool")).status).toBe("disabled");
     expect(s.opened.length + p.opened.length).toBe(0);
@@ -284,6 +284,141 @@ describe("suppression", () => {
     const state = new URL(s.opened[0]).searchParams.get("state");
     await fetch(`http://127.0.0.1:${s.port}/callback?code=thecode&state=${state}`);
     await vi.waitFor(async () => expect(await isLoggedOut(s.config.siteUrl, dir)).toBe(false));
+  });
+});
+describe("reason messages", () => {
+  const noSecrets = (m?: string) => { expect(m).toBeTruthy(); expect(m).not.toMatch(/https?:\/\/|code=|token/i); };
+  it("logged-out says the user logged out and names the login tool and the CLI command", async () => {
+    const s = await setup();
+    await markLoggedOut(s.config.siteUrl, dir);
+    const r = await s.make().requestLogin("tool");
+    expect(r.message).toMatch(/logged out .*logout command/);
+    expect(r.message).toMatch(/will not open a login page by itself/);
+    expect(r.message).toMatch(/node .* login/);
+    expect(r.message).toMatch(/Ask the user whether/);
+    expect(r.message).not.toMatch(/use the login tool/i);
+    noSecrets(r.message);
+  });
+  it("disabled tells the model to ask the user, not to call the login tool", async () => {
+    const s = await setup({ oauthAutoLogin: false });
+    const r = await s.make().requestLogin("tool");
+    expect(r.status).toBe("disabled");
+    expect(r.message).toMatch(/user turned automatic WordPress login off/);
+    expect(r.message).toMatch(/Ask the user whether/);
+    expect(r.message).toMatch(/Do not call the login tool/);
+    expect(r.message).not.toMatch(/use the login tool/i);
+    expect(r.message).toMatch(/node .* login/);
+    noSecrets(r.message);
+  });
+  it("auto login disabled names WP_OAUTH_AUTO_LOGIN=false", async () => {
+    const s = await setup({ oauthAutoLogin: false });
+    const r = await s.make().requestLogin("tool");
+    expect(r.message).toMatch(/WP_OAUTH_AUTO_LOGIN=false/);
+    noSecrets(r.message);
+  });
+  it("non-macOS says macOS only", async () => {
+    const s = await setup();
+    const r = await s.make({ platform: "linux" }).requestLogin("tool");
+    expect(r.message).toMatch(/only works on macOS/);
+    noSecrets(r.message);
+  });
+  it("cooldown, no-browser and pending-elsewhere keep distinct messages", async () => {
+    const s = await setup();
+    let now = NOW;
+    const a = s.make({ now: () => now });
+    expect((await a.requestLogin("tool")).message).toMatch(/opened in your browser/);
+    expect((await s.make({ now: () => now }).requestLogin("tool")).message).toMatch(/already in progress/);
+    a.cancel();
+    await sleep(50);
+    now += 30_000;
+    const c = await s.make({ now: () => now }).requestLogin("tool");
+    expect(c.status).toBe("cooldown");
+    expect(c.message).toMatch(/started a moment ago/);
+    const n = await setup();
+    const r = await n.make({ openBrowser: async () => { throw new Error("x"); } }).requestLogin("tool");
+    expect(r.message).toMatch(/no browser could be opened/);
+  });
+  it("failed has a message without secrets", async () => {
+    const s = await setup();
+    const r = await s.make({ discover: async () => { throw new Error("secret-detail"); } }).requestLogin("tool");
+    expect(r.status).toBe("failed");
+    expect(r.message).not.toMatch(/secret-detail/);
+    noSecrets(r.message);
+  });
+});
+describe("AutoLoginManager.loginNow (login tool)", () => {
+  it("opens despite the logged-out marker and clears it on success", async () => {
+    const s = await setup();
+    await markLoggedOut(s.config.siteUrl, dir);
+    const m = s.make();
+    const r = await m.loginNow();
+    expect(r.status).toBe("opened");
+    expect(r.message).not.toMatch(/https?:\/\//);
+    expect(s.opened).toHaveLength(1);
+    expect(await isLoggedOut(s.config.siteUrl, dir)).toBe(true);
+    const state = new URL(s.opened[0]).searchParams.get("state");
+    await fetch(`http://127.0.0.1:${s.port}/callback?code=thecode&state=${state}`);
+    await vi.waitFor(async () => expect(await isLoggedOut(s.config.siteUrl, dir)).toBe(false));
+  });
+  it("works when WP_OAUTH_AUTO_LOGIN=false", async () => {
+    const s = await setup({ oauthAutoLogin: false });
+    expect((await s.make().loginNow()).status).toBe("opened");
+  });
+  it("opens no browser when already logged in, unless force is set", async () => {
+    const s = await setup();
+    s.store.tokens = { accessToken: "AT", expiresAt: NOW + 3_600_000 };
+    const r = await s.make().loginNow();
+    expect(r.status).toBe("logged-in");
+    expect(r.message).toMatch(/Already logged in/);
+    expect(s.opened).toHaveLength(0);
+    expect(await portFree(s.port)).toBe(true);
+    expect((await s.make().loginNow({ force: true })).status).toBe("opened");
+  });
+  it("a pending login gets the prompt reply and no second browser", async () => {
+    const s = await setup();
+    const m = s.make();
+    await m.loginNow();
+    const r = await m.loginNow();
+    expect(r.status).toBe("opened");
+    expect(r.message).toMatch(/Approve it/);
+    expect(s.opened).toHaveLength(1);
+  });
+  it("two processes open exactly one browser; the other reports pending-elsewhere", async () => {
+    const s = await setup();
+    const [a, b] = [s.make(), s.make()];
+    const rs = await Promise.all([a.loginNow(), b.loginNow()]);
+    expect(rs.map((r) => r.status).sort()).toEqual(["opened", "pending-elsewhere"]);
+    expect(s.opened).toHaveLength(1);
+  });
+  it("bypasses the 120 s cooldown but enforces the minimum interval across processes", async () => {
+    const s = await setup();
+    let now = NOW;
+    await writeLastLaunch(s.config.siteUrl, now - 5_000, dir);
+    const m = s.make({ now: () => now });
+    expect((await m.loginNow()).status).toBe("cooldown");
+    expect(s.opened).toHaveLength(0);
+    expect(await portFree(s.port)).toBe(true);
+    now += 25_000; // 30 s since the last launch: inside the 120 s cooldown, past the minimum interval
+    expect((await m.requestLogin("tool")).status).toBe("cooldown");
+    expect((await m.loginNow()).status).toBe("opened");
+    expect(s.opened).toHaveLength(1);
+  });
+  it("enforces the minimum interval in-process and does not loop", async () => {
+    const s = await setup();
+    const now = NOW;
+    const m = s.make({ now: () => now });
+    await m.loginNow();
+    m.cancel();
+    await sleep(50);
+    expect((await m.loginNow()).status).toBe("cooldown");
+    expect(s.opened).toHaveLength(1);
+  });
+  it("is skipped on non-macOS and in app-password mode", async () => {
+    const s = await setup();
+    expect((await s.make({ platform: "linux" }).loginNow()).status).toBe("unsupported");
+    const p = await setup({ authMethod: "app-password" });
+    expect((await p.make().loginNow()).message).toMatch(/application password/);
+    expect(s.opened.length + p.opened.length).toBe(0);
   });
 });
 describe("elicitation fallback", () => {
@@ -325,5 +460,294 @@ describe("secrets", () => {
     const text = [...s.logs, r?.message ?? ""].join("\n");
     for (const secret of ["AT-OLD-SECRET", "RT-OLD-SECRET", "AT-NEW", "thecode-SECRET"]) expect(text).not.toContain(secret);
     expect(r?.message).not.toMatch(/https?:\/\//);
+  });
+});
+
+describe("login tool: server-rejected credentials (finding 1)", () => {
+  it("starts a login without force when the server rejected a locally valid token", async () => {
+    const s = await setup();
+    s.store.tokens = { accessToken: "AT", refreshToken: "RT", expiresAt: NOW + 3_600_000 };
+    const r = await s.make({ loginRequired: async () => true }).loginNow();
+    expect(r.status).toBe("opened");
+    expect(s.opened).toHaveLength(1);
+  });
+  it("still says already logged in when the token is genuinely usable", async () => {
+    const s = await setup();
+    s.store.tokens = { accessToken: "AT", expiresAt: NOW + 3_600_000 };
+    const r = await s.make({ loginRequired: async () => false }).loginNow();
+    expect(r.status).toBe("logged-in");
+    expect(s.opened).toHaveLength(0);
+  });
+  it("a throwing loginRequired is treated as not required", async () => {
+    const s = await setup();
+    s.store.tokens = { accessToken: "AT", expiresAt: NOW + 3_600_000 };
+    const r = await s.make({ loginRequired: async () => { throw new Error("x"); } }).loginNow();
+    expect(r.status).toBe("logged-in");
+  });
+});
+describe("login tool: confirmation before overriding a logout (finding 2)", () => {
+  it("declined confirmation opens nothing", async () => {
+    const s = await setup();
+    await markLoggedOut(s.config.siteUrl, dir);
+    const confirmOverride = vi.fn(async () => false);
+    const r = await s.make({ confirmOverride }).loginNow();
+    expect(r.status).toBe("declined");
+    expect(confirmOverride).toHaveBeenCalledTimes(1);
+    expect(s.opened).toHaveLength(0);
+    expect(await portFree(s.port)).toBe(true);
+  });
+  it("a throwing confirmation counts as declined", async () => {
+    const s = await setup({ oauthAutoLogin: false });
+    const r = await s.make({ confirmOverride: async () => { throw new Error("x"); } }).loginNow();
+    expect(r.status).toBe("declined");
+    expect(s.opened).toHaveLength(0);
+  });
+  it("accepted confirmation opens the login after a logout", async () => {
+    const s = await setup();
+    await markLoggedOut(s.config.siteUrl, dir);
+    expect((await s.make({ confirmOverride: async () => true }).loginNow()).status).toBe("opened");
+    expect(s.opened).toHaveLength(1);
+  });
+  it("is not asked when nothing is overridden (no logout marker, auto login on)", async () => {
+    const s = await setup();
+    const confirmOverride = vi.fn(async () => false);
+    expect((await s.make({ confirmOverride }).loginNow()).status).toBe("opened");
+    expect(confirmOverride).not.toHaveBeenCalled();
+  });
+});
+describe("runLoginTool (finding 3)", () => {
+  it("logs a sanitized message to stderr when loginNow throws", async () => {
+    const logs: unknown[][] = [];
+    const text = await runLoginTool({ loginNow: async () => { throw new Error("boom"); } }, false, (...a) => logs.push(a));
+    expect(text).toMatch(/could not be started/);
+    expect(logs).toEqual([["Login tool failed:", "boom"]]);
+  });
+  it("logs a generic line for non-Error throws and returns the manager message otherwise", async () => {
+    const logs: unknown[][] = [];
+    await runLoginTool({ loginNow: async () => { throw "tok-secret"; } }, false, (...a) => logs.push(a));
+    expect(JSON.stringify(logs)).not.toMatch(/tok-secret/);
+    expect(await runLoginTool({ loginNow: async () => ({ status: "opened", message: "hi" }) }, true, () => {})).toBe("hi");
+  });
+});
+describe("login tool: review findings (single flight, return cap, force confirmation)", () => {
+  it("concurrent loginNow calls launch once", async () => {
+    const s = await setup();
+    const m = s.make();
+    const [a, b] = await Promise.all([m.loginNow(), m.loginNow()]);
+    expect(s.opened).toHaveLength(1);
+    expect([a.status, b.status]).toContain("opened");
+  });
+  it("loginNow and requestLogin racing launch once, even while a confirmation is outstanding", async () => {
+    const s = await setup();
+    await markLoggedOut(s.config.siteUrl, dir);
+    let release!: (v: boolean) => void;
+    const m = s.make({ confirmOverride: () => new Promise<boolean>((r) => { release = r; }) });
+    const tool = m.loginNow();
+    await vi.waitFor(() => expect(release).toBeTypeOf("function"));
+    const other = await m.requestLogin("tool");
+    expect(other.status).toBe("confirming");
+    release(true);
+    expect((await tool).status).toBe("opened");
+    expect(s.opened).toHaveLength(1);
+  });
+  it("returns within launchWait while confirmation is outstanding, then launches after acceptance", async () => {
+    const s = await setup();
+    await markLoggedOut(s.config.siteUrl, dir);
+    let release!: (v: boolean) => void;
+    const m = s.make({ launchWaitMs: 100, confirmOverride: () => new Promise<boolean>((r) => { release = r; }) });
+    const t0 = Date.now();
+    const r = await m.loginNow();
+    expect(Date.now() - t0).toBeLessThan(1000);
+    expect(r.status).toBe("confirming");
+    expect(r.message).toMatch(/waiting for the user to confirm/);
+    expect(s.opened).toHaveLength(0);
+    release(true);
+    await vi.waitFor(() => expect(s.opened).toHaveLength(1));
+  });
+  it("a background decline opens nothing and frees the guard", async () => {
+    const s = await setup();
+    await markLoggedOut(s.config.siteUrl, dir);
+    let release!: (v: boolean) => void;
+    const m = s.make({ launchWaitMs: 50, confirmOverride: () => new Promise<boolean>((r) => { release = r; }) });
+    expect((await m.loginNow()).status).toBe("confirming");
+    release(false);
+    await sleep(20);
+    expect(s.opened).toHaveLength(0);
+    // The prompt was shown a moment ago, so it is not shown again (prompt rate limit).
+    expect((await m.loginNow()).status).toBe("declined");
+  });
+  it("force on a logged-in session asks for confirmation; declined opens nothing", async () => {
+    const s = await setup();
+    s.store.tokens = { accessToken: "AT", expiresAt: NOW + 3_600_000 };
+    const confirmOverride = vi.fn(async () => false);
+    const r = await s.make({ confirmOverride }).loginNow({ force: true });
+    expect(r.status).toBe("declined");
+    expect(confirmOverride).toHaveBeenCalledWith("force");
+    expect(s.opened).toHaveLength(0);
+  });
+  it("force accepted opens once, and a second force within the minimum interval is not even asked", async () => {
+    const s = await setup();
+    s.store.tokens = { accessToken: "AT", expiresAt: NOW + 3_600_000 };
+    const confirmOverride = vi.fn(async () => true);
+    const m = s.make({ confirmOverride });
+    expect((await m.loginNow({ force: true })).status).toBe("opened");
+    m.cancel();
+    await sleep(30);
+    expect((await m.loginNow({ force: true })).status).toBe("cooldown");
+    expect(confirmOverride).toHaveBeenCalledTimes(1);
+    expect(s.opened).toHaveLength(1);
+  });
+  it("force with no usable login needs no confirmation", async () => {
+    const s = await setup();
+    const confirmOverride = vi.fn(async () => false);
+    expect((await s.make({ confirmOverride }).loginNow({ force: true })).status).toBe("opened");
+    expect(confirmOverride).not.toHaveBeenCalled();
+  });
+});
+
+describe("busy and confirming states", () => {
+  it("a busy call with no confirmation outstanding gets a neutral starting reply, not confirming", async () => {
+    const s = await setup();
+    let release!: () => void;
+    const m = s.make({ discover: () => new Promise((r) => { release = () => r({ authorize: `${s.config.siteUrl}/a/`, token: `${s.config.siteUrl}/t/` }); }) });
+    const first = m.loginNow();
+    const second = await m.requestLogin("tool");
+    expect(second.status).toBe("starting");
+    expect(second.message).not.toMatch(/confirm/);
+    await vi.waitFor(() => expect(release).toBeTypeOf("function"));
+    release();
+    await first;
+  });
+  it("loginNow cap reports starting when no confirmation is outstanding", async () => {
+    const s = await setup();
+    const m = s.make({ launchWaitMs: 50, loginRequired: () => new Promise<boolean>(() => undefined) });
+    s.store.tokens = { accessToken: "AT", expiresAt: NOW + 3_600_000 };
+    const r = await m.loginNow();
+    expect(r.status).toBe("starting");
+  });
+  it("busy status is confirming only while confirmOverride is pending, and not after a decline", async () => {
+    const s = await setup();
+    await markLoggedOut(s.config.siteUrl, dir);
+    let release!: (v: boolean) => void;
+    const m = s.make({ confirmOverride: () => new Promise<boolean>((r) => { release = r; }) });
+    const tool = m.loginNow();
+    await vi.waitFor(() => expect(release).toBeTypeOf("function"));
+    expect((await m.requestLogin("tool")).status).toBe("confirming");
+    release(false);
+    expect((await tool).status).toBe("declined");
+  });
+});
+describe("fail closed when the client cannot confirm", () => {
+  it("confirmOverride 'unavailable' blocks the login, opens nothing and says not to retry", async () => {
+    const s = await setup();
+    await markLoggedOut(s.config.siteUrl, dir);
+    const r = await s.make({ confirmOverride: async () => "unavailable" }).loginNow();
+    expect(r.status).toBe("declined");
+    expect(s.opened).toHaveLength(0);
+    expect(r.message).toMatch(/Do not retry/);
+    expect(r.message).toMatch(/node .* login/);
+    expect(r.message).not.toMatch(/https?:\/\//);
+    expect(await isLoggedOut(s.config.siteUrl, dir)).toBe(true);
+  });
+  it("unavailable also blocks force on a logged-in session", async () => {
+    const s = await setup();
+    s.store.tokens = { accessToken: "AT", expiresAt: NOW + 3_600_000 };
+    const r = await s.make({ confirmOverride: async () => "unavailable" }).loginNow({ force: true });
+    expect(r.status).toBe("declined");
+    expect(s.opened).toHaveLength(0);
+  });
+});
+describe("confirmWithClient", () => {
+  const mk = (cap: { form?: object; url?: object } | undefined, ask: () => Promise<{ action: string }>, env: Record<string, string> = {}) => {
+    const logs: string[] = [];
+    const ask2 = vi.fn(ask);
+    return { logs, ask: ask2, run: (kind: "override" | "force" = "force") => confirmWithClient({ capability: () => cap, ask: ask2, env, log: (l) => logs.push(l) }, kind) };
+  };
+  it("no elicitation declared: unavailable, never asks, logs it", async () => {
+    const c = mk(undefined, async () => ({ action: "accept" }));
+    expect(await c.run()).toBe("unavailable");
+    expect(c.ask).not.toHaveBeenCalled();
+    expect(c.logs).toEqual([expect.stringMatching(/unavailable.*login blocked/)]);
+  });
+  it("url-only elicitation: unavailable", async () => {
+    const c = mk({ url: {} }, async () => ({ action: "accept" }));
+    expect(await c.run("override")).toBe("unavailable");
+    expect(c.ask).not.toHaveBeenCalled();
+  });
+  it("WP_MCP_LOGIN_NO_CONFIRM=true lets a client without form elicitation proceed, and logs it", async () => {
+    const c = mk(undefined, async () => ({ action: "accept" }), { WP_MCP_LOGIN_NO_CONFIRM: "true" });
+    expect(await c.run()).toBe(true);
+    expect(c.logs[0]).toMatch(/skipped.*WP_MCP_LOGIN_NO_CONFIRM/);
+    const other = mk({ url: {} }, async () => ({ action: "accept" }), { WP_MCP_LOGIN_NO_CONFIRM: "yes" });
+    expect(await other.run()).toBe("unavailable");
+  });
+  it("form declared: asks, and logs asked then accepted", async () => {
+    const c = mk({ form: {} }, async () => ({ action: "accept" }));
+    expect(await c.run()).toBe(true);
+    expect(c.logs).toEqual(["Login confirmation (force): asked", "Login confirmation (force): accepted"]);
+  });
+  it("an empty capability object counts as form support", async () => {
+    const c = mk({}, async () => ({ action: "accept" }));
+    expect(await c.run()).toBe(true);
+  });
+  it("logs declined and cancelled, and returns false", async () => {
+    const d = mk({ form: {} }, async () => ({ action: "decline" }));
+    expect(await d.run("override")).toBe(false);
+    expect(d.logs[1]).toBe("Login confirmation (override): declined");
+    const x = mk({ form: {} }, async () => ({ action: "cancel" }));
+    expect(await x.run()).toBe(false);
+    expect(x.logs[1]).toMatch(/cancelled/);
+  });
+  it("logs timed out and failed, returns false, and logs no secrets", async () => {
+    const t = mk({ form: {} }, async () => { throw new Error("Request timed out"); });
+    expect(await t.run()).toBe(false);
+    expect(t.logs[1]).toBe("Login confirmation (force): timed out");
+    const f = mk({ form: {} }, async () => { throw new Error("boom https://x.example/?code=abc"); });
+    expect(await f.run()).toBe(false);
+    expect(f.logs[1]).toBe("Login confirmation (force): failed");
+    for (const l of [...t.logs, ...f.logs]) expect(l).not.toMatch(/https?:|code=/);
+  });
+});
+describe("review findings: prompt rate limit and blocked-before-busy", () => {
+  it("does not show a second confirmation within the minimum interval after a decline, and logs why", async () => {
+    const s = await setup();
+    await markLoggedOut(s.config.siteUrl, dir);
+    let t = NOW;
+    const confirmOverride = vi.fn(async () => false);
+    const m = s.make({ confirmOverride, now: () => t });
+    expect((await m.loginNow()).status).toBe("declined");
+    t += 5_000;
+    const r = await m.loginNow();
+    expect(r.status).toBe("declined");
+    expect(r.message).toMatch(/Stop calling the login tool until the user asks/);
+    expect(confirmOverride).toHaveBeenCalledTimes(1);
+    expect(s.logs.some((l) => /not shown again/.test(l))).toBe(true);
+    expect(s.logs.join("\n")).not.toMatch(/https?:\/\//);
+    t += MIN_PROMPT_INTERVAL_MS;
+    await m.loginNow();
+    expect(confirmOverride).toHaveBeenCalledTimes(2);
+  });
+  it("rate-limits prompts after an 'unavailable' result and after a throwing prompt", async () => {
+    const s = await setup();
+    await markLoggedOut(s.config.siteUrl, dir);
+    const confirmOverride = vi.fn(async () => "unavailable" as const);
+    const m = s.make({ confirmOverride });
+    expect((await m.loginNow()).status).toBe("declined");
+    expect((await m.loginNow()).status).toBe("declined");
+    expect(confirmOverride).toHaveBeenCalledTimes(1);
+    const s2 = await setup();
+    await markLoggedOut(s2.config.siteUrl, dir);
+    const throwing = vi.fn(async () => { throw new Error("x"); });
+    const m2 = s2.make({ confirmOverride: throwing });
+    await m2.loginNow();
+    await m2.loginNow();
+    expect(throwing).toHaveBeenCalledTimes(1);
+  });
+  it("a parallel call while the gate is checked reports the block, not 'starting'", async () => {
+    const s = await setup();
+    await markLoggedOut(s.config.siteUrl, dir);
+    const m = s.make();
+    const rs = await Promise.all([m.requestLogin("tool"), m.requestLogin("tool")]);
+    expect(rs.map((r) => r.status)).toEqual(["logged-out", "logged-out"]);
   });
 });

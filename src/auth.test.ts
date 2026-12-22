@@ -82,6 +82,31 @@ describe("OAuthProvider", () => {
     await expect(p.getAuthHeader()).rejects.toBeInstanceOf(LoginRequiredError);
     expect(calls.length).toBe(1);
   });
+  it("isLoginRequired: false for a usable token, true after the server rejects it with no refresh path", async () => {
+    store.tokens = { accessToken: "AT", expiresAt: now + 3_600_000 };
+    const p = provider();
+    expect(await p.isLoginRequired()).toBe(false);
+    await expect(p.onUnauthorized("Bearer AT")).rejects.toBeInstanceOf(LoginRequiredError);
+    expect(await p.isLoginRequired()).toBe(true);
+  });
+  it("isLoginRequired: true after a revoked refresh token even though the access token looks fresh", async () => {
+    refreshImpl = async () => { throw new EndpointError("Token request failed (status 400, invalid_grant)", 400, "invalid_grant"); };
+    store.tokens = { accessToken: "AT", refreshToken: "RT", expiresAt: now + 3_600_000 };
+    const p = provider();
+    expect(await p.isLoginRequired()).toBe(false);
+    await expect(p.onUnauthorized("Bearer AT")).rejects.toBeInstanceOf(LoginRequiredError);
+    expect(await p.isLoginRequired()).toBe(true);
+    store.tokens = { accessToken: "AT2", refreshToken: "RT2", expiresAt: now + 3_600_000 };
+    expect(await p.isLoginRequired()).toBe(false);
+  });
+  it("isLoginRequired: true with no tokens; a transient refresh failure does not require login", async () => {
+    expect(await provider().isLoginRequired()).toBe(true);
+    refreshImpl = async () => { throw new Error("timeout"); };
+    store.tokens = { accessToken: "AT", refreshToken: "RT", expiresAt: now + 3_600_000 };
+    const p = provider();
+    await p.onUnauthorized("Bearer AT").catch(() => undefined);
+    expect(await p.isLoginRequired()).toBe(false);
+  });
   it("a failed discovery is a retryable error, not a latched login-required", async () => {
     let fail = true;
     const p = new OAuthProvider({ config, store, refresh: async (_d, r) => { calls.push(r); return { accessToken: "N", expiresAt: now + 3_600_000 }; }, discover: async () => { if (fail) throw new Error("nope"); return { authorize: "https://example.com/a", token: "https://example.com/t" }; }, now: () => now, lockDir: dir, sleep: async () => {} });
@@ -323,6 +348,14 @@ describe("LoginRequiredError and AutoLoginProvider", () => {
       expect(err).toBeInstanceOf(LoginRequiredError);
       expect(err).not.toBeInstanceOf(LoginPendingError);
       expect(err.message).toMatch(/Not logged in to WordPress.*login$/);
+    }
+  });
+  it("uses the manager's reason message for blocked statuses", async () => {
+    for (const status of ["disabled", "logged-out", "unsupported", "failed"]) {
+      const err = await new AutoLoginProvider(provider(), login(status, `reason ${status}`)).getAuthHeader().catch((e) => e as Error);
+      expect(err).toBeInstanceOf(LoginRequiredError);
+      expect(err).not.toBeInstanceOf(LoginPendingError);
+      expect(err.message).toBe(`reason ${status}`);
     }
   });
   it("keeps the original error when the manager throws", async () => {

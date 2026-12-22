@@ -7,7 +7,9 @@ import { createWPRequester } from "./wp-client.js";
 import { AppPasswordProvider, AutoLoginProvider, OAuthProvider, type AuthProvider } from "./auth.js";
 import { KeychainTokenStore } from "./token-store.js";
 import { runLogin, runLogout, systemOpenBrowser } from "./login.js";
-import { AutoLoginManager, guiOpenBrowser } from "./auto-login.js";
+import { AutoLoginManager, confirmWithClient, guiOpenBrowser, runLoginTool } from "./auto-login.js";
+import { toolError } from "./tool-errors.js";
+import { fatalStackLine, initLogger, logLine } from "./logger.js";
 import { clearLoggedOut, markLoggedOut } from "./login-state.js";
 import { randomUUID } from "node:crypto";
 
@@ -180,6 +182,22 @@ async function makeWPRequest<T>(opts: {
 }): Promise<T> {
   return wpRequester<T>(opts);
 }
+// ================ LOGIN TOOL ================
+// Set by main() for OAuth mode; null with application passwords.
+let loginManager: AutoLoginManager | null = null;
+server.tool(
+  "login",
+  "Open the WordPress login page in the user's browser. Call this ONLY when the user asks to log in to WordPress, or when another tool reported that login is required (for example after the user ran the logout command). Do not call it otherwise. It returns right away; the user must approve in the browser, then you retry the original request. The reply never contains the login URL.",
+  {
+    force: z.boolean().optional().default(false).describe("Log in again even if already logged in. Only when the user explicitly asks to re-login."),
+  },
+  async ({ force }) => {
+    if (!loginManager) {
+      return { content: [{ type: "text", text: "Login is not needed: this server uses an application password (WP_AUTH_METHOD=app-password)." }] };
+    }
+    return { content: [{ type: "text", text: await runLoginTool(loginManager, force) }] };
+  }
+);
 // ================ USER TOOLS ================
 
 // Get Users with advanced filtering
@@ -264,14 +282,7 @@ server.tool(
         ],
       };
     } catch (error) {
-      return {
-        content: [
-          {
-            type: "text",
-            text: `Error retrieving users: ${error instanceof Error ? error.message : String(error)}`,
-          },
-        ],
-      };
+      return toolError("Error retrieving users", error);
     }
   }
 );
@@ -300,14 +311,7 @@ server.tool(
         ],
       };
     } catch (error) {
-      return {
-        content: [
-          {
-            type: "text",
-            text: `Error retrieving user: ${error instanceof Error ? error.message : String(error)}`,
-          },
-        ],
-      };
+      return toolError("Error retrieving user", error);
     }
   }
 );
@@ -376,14 +380,7 @@ server.tool(
         ],
       };
     } catch (error) {
-      return {
-        content: [
-          {
-            type: "text",
-            text: `Error creating user: ${error instanceof Error ? error.message : String(error)}`,
-          },
-        ],
-      };
+      return toolError("Error creating user", error);
     }
   }
 );
@@ -464,14 +461,7 @@ server.tool(
         ],
       };
     } catch (error) {
-      return {
-        content: [
-          {
-            type: "text",
-            text: `Error updating user: ${error instanceof Error ? error.message : String(error)}`,
-          },
-        ],
-      };
+      return toolError("Error updating user", error);
     }
   }
 );
@@ -514,14 +504,7 @@ server.tool(
         ],
       };
     } catch (error) {
-      return {
-        content: [
-          {
-            type: "text",
-            text: `Error deleting user: ${error instanceof Error ? error.message : String(error)}`,
-          },
-        ],
-      };
+      return toolError("Error deleting user", error);
     }
   }
 );
@@ -642,14 +625,7 @@ server.tool(
         ],
       };
     } catch (error) {
-      return {
-        content: [
-          {
-            type: "text",
-            text: `Error retrieving posts: ${error instanceof Error ? error.message : String(error)}`,
-          },
-        ],
-      };
+      return toolError("Error retrieving posts", error);
     }
   }
 );
@@ -682,14 +658,7 @@ server.tool(
         ],
       };
     } catch (error) {
-      return {
-        content: [
-          {
-            type: "text",
-            text: `Error retrieving post: ${error instanceof Error ? error.message : String(error)}`,
-          },
-        ],
-      };
+      return toolError("Error retrieving post", error);
     }
   }
 );
@@ -776,14 +745,7 @@ server.tool(
         ],
       };
     } catch (error) {
-      return {
-        content: [
-          {
-            type: "text",
-            text: `Error creating post: ${error instanceof Error ? error.message : String(error)}`,
-          },
-        ],
-      };
+      return toolError("Error creating post", error);
     }
   }
 );
@@ -882,14 +844,7 @@ server.tool(
         ],
       };
     } catch (error) {
-      return {
-        content: [
-          {
-            type: "text",
-            text: `Error updating post: ${error instanceof Error ? error.message : String(error)}`,
-          },
-        ],
-      };
+      return toolError("Error updating post", error);
     }
   }
 );
@@ -929,14 +884,7 @@ server.tool(
         ],
       };
     } catch (error) {
-      return {
-        content: [
-          {
-            type: "text",
-            text: `Error deleting post: ${error instanceof Error ? error.message : String(error)}`,
-          },
-        ],
-      };
+      return toolError("Error deleting post", error);
     }
   }
 );
@@ -984,14 +932,7 @@ server.tool(
         ],
       };
     } catch (error) {
-      return {
-        content: [
-          {
-            type: "text",
-            text: `Error retrieving comments: ${error instanceof Error ? error.message : String(error)}`,
-          },
-        ],
-      };
+      return toolError("Error retrieving comments", error);
     }
   }
 );
@@ -1030,14 +971,7 @@ server.tool(
         ],
       };
     } catch (error) {
-      return {
-        content: [
-          {
-            type: "text",
-            text: `Error creating comment: ${error instanceof Error ? error.message : String(error)}`,
-          },
-        ],
-      };
+      return toolError("Error creating comment", error);
     }
   }
 );
@@ -1076,14 +1010,7 @@ Posts: ${highlights.posts || 0}
         ],
       };
     } catch (error) {
-      return {
-        content: [
-          {
-            type: "text",
-            text: `Error retrieving stats highlights: ${error instanceof Error ? error.message : String(error)}`,
-          },
-        ],
-      };
+      return toolError("Error retrieving stats highlights", error);
     }
   }
 );
@@ -1130,14 +1057,7 @@ ${summary.comments?.fields?.map(f => `${f.period}: ${f.value}`).join('\n') || "N
         ],
       };
     } catch (error) {
-      return {
-        content: [
-          {
-            type: "text",
-            text: `Error retrieving stats summary: ${error instanceof Error ? error.message : String(error)}`,
-          },
-        ],
-      };
+      return toolError("Error retrieving stats summary", error);
     }
   }
 );
@@ -1178,14 +1098,7 @@ URL: ${post.url || "No URL"}
         ],
       };
     } catch (error) {
-      return {
-        content: [
-          {
-            type: "text",
-            text: `Error retrieving top posts: ${error instanceof Error ? error.message : String(error)}`,
-          },
-        ],
-      };
+      return toolError("Error retrieving top posts", error);
     }
   }
 );
@@ -1225,14 +1138,7 @@ ${ref.is_spam ? "⚠️ Marked as spam" : ""}
         ],
       };
     } catch (error) {
-      return {
-        content: [
-          {
-            type: "text",
-            text: `Error retrieving referrers: ${error instanceof Error ? error.message : String(error)}`,
-          },
-        ],
-      };
+      return toolError("Error retrieving referrers", error);
     }
   }
 );
@@ -1271,14 +1177,7 @@ Percentage: ${country.views_percent ? Math.round(country.views_percent * 100) / 
         ],
       };
     } catch (error) {
-      return {
-        content: [
-          {
-            type: "text",
-            text: `Error retrieving country views: ${error instanceof Error ? error.message : String(error)}`,
-          },
-        ],
-      };
+      return toolError("Error retrieving country views", error);
     }
   }
 );
@@ -1326,14 +1225,7 @@ ${postStats.data.map((item: WPPostStatsData) => `${item.period || "Unknown"}: ${
         ],
       };
     } catch (error) {
-      return {
-        content: [
-          {
-            type: "text",
-            text: `Error retrieving post stats: ${error instanceof Error ? error.message : String(error)}`,
-          },
-        ],
-      };
+      return toolError("Error retrieving post stats", error);
     }
   }
 );
@@ -1395,14 +1287,7 @@ server.tool(
         ],
       };
     } catch (error) {
-      return {
-        content: [
-          {
-            type: "text",
-            text: `Error retrieving site stats: ${error instanceof Error ? error.message : String(error)}`,
-          },
-        ],
-      };
+      return toolError("Error retrieving site stats", error);
     }
   }
 );
@@ -1432,14 +1317,7 @@ server.tool(
         ],
       };
     } catch (error) {
-      return {
-        content: [
-          {
-            type: "text",
-            text: `Error reporting referrer as spam: ${error instanceof Error ? error.message : String(error)}`,
-          },
-        ],
-      };
+      return toolError("Error reporting referrer as spam", error);
     }
   }
 );
@@ -1469,14 +1347,7 @@ server.tool(
         ],
       };
     } catch (error) {
-      return {
-        content: [
-          {
-            type: "text",
-            text: `Error removing referrer from spam list: ${error instanceof Error ? error.message : String(error)}`,
-          },
-        ],
-      };
+      return toolError("Error removing referrer from spam list", error);
     }
   }
 );
@@ -1516,14 +1387,7 @@ URL: ${click.url || "No URL"}
         ],
       };
     } catch (error) {
-      return {
-        content: [
-          {
-            type: "text",
-            text: `Error retrieving clicks data: ${error instanceof Error ? error.message : String(error)}`,
-          },
-        ],
-      };
+      return toolError("Error retrieving clicks data", error);
     }
   }
 );
@@ -1561,14 +1425,7 @@ Views: ${term.views || 0}
         ],
       };
     } catch (error) {
-      return {
-        content: [
-          {
-            type: "text",
-            text: `Error retrieving search terms: ${error instanceof Error ? error.message : String(error)}`,
-          },
-        ],
-      };
+      return toolError("Error retrieving search terms", error);
     }
   }
 );
@@ -1636,14 +1493,7 @@ server.tool(
         ],
       };
     } catch (error) {
-      return {
-        content: [
-          {
-            type: "text",
-            text: `Error retrieving streak stats: ${error instanceof Error ? error.message : String(error)}`,
-          },
-        ],
-      };
+      return toolError("Error retrieving streak stats", error);
     }
   }
 );
@@ -1728,14 +1578,7 @@ server.tool(
         ],
       };
     } catch (error) {
-      return {
-        content: [
-          {
-            type: "text",
-            text: `Error retrieving categories: ${error instanceof Error ? error.message : String(error)}`,
-          },
-        ],
-      };
+      return toolError("Error retrieving categories", error);
     }
   }
 );
@@ -1764,14 +1607,7 @@ server.tool(
         ],
       };
     } catch (error) {
-      return {
-        content: [
-          {
-            type: "text",
-            text: `Error retrieving category: ${error instanceof Error ? error.message : String(error)}`,
-          },
-        ],
-      };
+      return toolError("Error retrieving category", error);
     }
   }
 );
@@ -1817,14 +1653,7 @@ server.tool(
         ],
       };
     } catch (error) {
-      return {
-        content: [
-          {
-            type: "text",
-            text: `Error creating category: ${error instanceof Error ? error.message : String(error)}`,
-          },
-        ],
-      };
+      return toolError("Error creating category", error);
     }
   }
 );
@@ -1884,14 +1713,7 @@ server.tool(
         ],
       };
     } catch (error) {
-      return {
-        content: [
-          {
-            type: "text",
-            text: `Error updating category: ${error instanceof Error ? error.message : String(error)}`,
-          },
-        ],
-      };
+      return toolError("Error updating category", error);
     }
   }
 );
@@ -1931,14 +1753,7 @@ server.tool(
         ],
       };
     } catch (error) {
-      return {
-        content: [
-          {
-            type: "text",
-            text: `Error deleting category: ${error instanceof Error ? error.message : String(error)}`,
-          },
-        ],
-      };
+      return toolError("Error deleting category", error);
     }
   }
 );
@@ -1987,16 +1802,40 @@ async function main() {
       process.exit(1);
     }
   }
+  // Server mode only (the login/logout subcommands above print to stderr for the user and never write the log file).
+  initLogger(config.siteUrl);
   let manager: AutoLoginManager | null = null;
   let auth: AuthProvider;
   if (config.authMethod === "app-password") {
     auth = new AppPasswordProvider(config);
   } else {
     const store = new KeychainTokenStore(config.siteUrl);
+    const oauth = new OAuthProvider({ config, store });
     manager = new AutoLoginManager({
       config,
       store,
-      log: (line) => console.error(line),
+      loginRequired: () => oauth.isLoginRequired(),
+      // Form elicitation confirms overriding a logout, WP_OAUTH_AUTO_LOGIN=false or `force`. Fails closed when the
+      // client cannot show a form (see confirmWithClient); WP_MCP_LOGIN_NO_CONFIRM=true opts out.
+      confirmOverride: (kind) =>
+        confirmWithClient(
+          {
+            capability: () => server.server.getClientCapabilities()?.elicitation,
+            ask: (k) =>
+              server.server.elicitInput(
+                {
+                  mode: "form",
+                  message: k === "force"
+                    ? "A tool asked to open the WordPress login page again although you are already logged in. Open it?"
+                    : "A tool asked to open the WordPress login page, although you logged out or turned automatic login off. Open it?",
+                  requestedSchema: { type: "object", properties: {} },
+                },
+                { timeout: 60000 }
+              ),
+          },
+          kind
+        ),
+      log: (line) => logLine(line),
       openBrowser: (url) => guiOpenBrowser(url, config),
       // URL-mode elicitation fallback: only when the client declared support for it.
       elicit: async (url) => {
@@ -2016,22 +1855,31 @@ async function main() {
         }
       },
     });
-    const oauth = new OAuthProvider({ config, store });
-    auth = config.oauthAutoLogin ? new AutoLoginProvider(oauth, manager) : oauth;
+    loginManager = manager;
+    // Always wrapped: the manager supplies the reason message when automatic login is off or blocked.
+    auth = new AutoLoginProvider(oauth, manager);
   }
   wpRequester = createWPRequester({ config, auth });
+  // One-time log line stating which elicitation modes the client declared.
+  server.server.oninitialized = () => {
+    const e = server.server.getClientCapabilities()?.elicitation;
+    logLine(
+      `MCP client elicitation capability: ${e ? `declared (form=${e.form !== undefined || e.url === undefined}, url=${e.url !== undefined})` : "not declared"}`
+    );
+  };
   const transport = new StdioServerTransport();
   await server.connect(transport);
-  console.error("WordPress MCP Server running on stdio");
+  logLine("WordPress MCP Server running on stdio");
   if (manager) {
     const m = manager;
     // The SDK stdio transport does not watch stdin end; cancel a pending login so the port is freed.
     process.stdin.once("end", () => m.cancel());
     process.stdin.once("close", () => m.cancel());
-    void m.onStartup().catch((e) => console.error("Auto login failed:", e instanceof Error ? e.message : "unknown error"));
+    void m.onStartup().catch((e) => logLine("Auto login failed:", e instanceof Error ? e.message : "unknown error"));
   }
 }
 main().catch((error) => {
-  console.error("Fatal error in main():", error);
+  logLine("Fatal error in main():", error);
+  logLine(fatalStackLine(error));
   process.exit(1);
 });
