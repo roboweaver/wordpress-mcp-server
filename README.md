@@ -29,7 +29,7 @@ Credentials and the target site URL are **not** part of the tool surface. The si
 - Node.js v20 or higher (the build runs on v18+, but the test toolchain requires v20+)
 - A WordPress site with the REST API enabled (default in WordPress 4.7+)
 - macOS (the token store is the Keychain, via `/usr/bin/security`)
-- The **IndieAuth** plugin (5.1.0 tested) and this repo's **`accuweaver-mcp-auth`** plugin on the WordPress site
+- The **IndieAuth** plugin (5.1.0 tested) and the [**`accuweaver-mcp-auth`**](https://github.com/roboweaver/accuweaver-mcp-auth) plugin on the WordPress site
 
 ## Installation
 
@@ -50,7 +50,7 @@ Credentials and the target site URL are **not** part of the tool surface. The si
 
 ## WordPress configuration
 1. Install and activate the **IndieAuth** plugin (slug `indieauth`, 5.1.0 tested). It is open source and acts as the OAuth 2.0 server with PKCE, refresh tokens and token revocation. No client registration or secret is needed: IndieAuth clients are public and identified by a URL.
-2. Install and activate **`accuweaver-mcp-auth`** from this repo: zip `wordpress-plugin/accuweaver-mcp-auth` and upload it under **Plugins → Add New → Upload Plugin**. It requires IndieAuth and does nothing but show an admin notice if IndieAuth is inactive. It:
+2. Install and activate **`accuweaver-mcp-auth`** from [roboweaver/accuweaver-mcp-auth](https://github.com/roboweaver/accuweaver-mcp-auth): download <https://github.com/roboweaver/accuweaver-mcp-auth/releases/latest/download/accuweaver-mcp-auth.zip> and upload it under **Plugins → Add New → Upload Plugin** (choose "Replace current with uploaded" when updating). It requires IndieAuth and does nothing but show an admin notice if IndieAuth is inactive. It:
    - serves the client document at `https://example.com/wp-json/accuweaver-mcp/v1/client`, listing the redirect URI `http://127.0.0.1:53682/callback`;
    - grants the few extra capabilities the MCP tools need (category management, and user management only when the opt-in `users` scope is requested; no page or comment-moderation caps) to tokens issued to the MCP client. The logged-in user's role still bounds them;
    - sets the default token lifetime to 4 hours;
@@ -246,18 +246,7 @@ Unit tests cover target validation / SSRF guard (`validateTarget`), configuratio
 
 ## Plugin versioning and release
 
-The plugin version has one source: the `Version:` header in `wordpress-plugin/accuweaver-mcp-auth/accuweaver-mcp-auth.php`. The `Stable tag:` in `readme.txt` is written from it and checked against it.
-
-```bash
-npm run plugin:bump -- patch        # or minor, major, or an explicit X.Y.Z
-# edit the TODO line under == Changelog == in readme.txt, then:
-npm run plugin:zip                  # builds dist/accuweaver-mcp-auth-<version>.zip (tests/ excluded)
-npm run plugin:check                # local version of the CI check (default base: origin/main)
-```
-
-`plugin:bump` updates both fields, adds a changelog stub, and builds the zip. Add `--no-zip` to skip the build. The zip is reproducible (fixed timestamps, sorted entries) and `dist/` is gitignored. Upload it in wp-admin under Plugins > Add New > Upload Plugin, then choose "Replace current with uploaded".
-
-The CI workflow (`.github/workflows/ci.yml`, on pull requests) runs the build and tests, `php -l` and the plugin tests, and `plugin:check`. The check fails when the two version fields disagree, or when any file under `wordpress-plugin/accuweaver-mcp-auth/` other than `tests/` changed against the base branch without a higher version. That includes `readme.txt`, because it ships in the zip.
+The plugin is versioned and released in [roboweaver/accuweaver-mcp-auth](https://github.com/roboweaver/accuweaver-mcp-auth); see its README.
 
 ## License
 
