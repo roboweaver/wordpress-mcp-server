@@ -7,6 +7,8 @@ import {
 } from "./oauth.js";
 import { discoverEndpoints, type Endpoints } from "./discovery.js";
 import { validateTarget } from "./security.js";
+import { checkClientDocument } from "./client-document.js";
+import type { HttpGet } from "./discovery.js";
 
 export interface LoginDeps {
   /** Writes a line to stderr (stdout is the MCP channel). */
@@ -15,6 +17,8 @@ export interface LoginDeps {
   env: Record<string, string | undefined>;
   noBrowser: boolean;
   http?: HttpPost;
+  /** GET used for the client document check; defaults to axios. */
+  httpGet?: HttpGet;
   /** Endpoint resolution; defaults to overrides then discovery. */
   discover?: (config: WPConfig) => Promise<Endpoints>;
   timeoutMs?: number;
@@ -57,6 +61,8 @@ export async function runLogin({ config, store, deps }: { config: WPConfig; stor
     signal: deps.signal,
     onListening: async () => {
       await deps.beforeLaunch?.();
+      // After beforeLaunch so a skipped attempt (valid tokens, cooldown) makes no request: one fetch per login attempt.
+      await checkClientDocument(config, { http: deps.httpGet, log: deps.log });
       deps.log("Open this URL to log in to WordPress:");
       deps.log(authorizeUrl);
       if (!deps.noBrowser) {

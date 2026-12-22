@@ -1,7 +1,7 @@
 import { resolve } from "node:path";
 import type { WPConfig } from "./config.js";
 import type { StoredTokens, TokenStore } from "./token-store.js";
-import type { Endpoints } from "./discovery.js";
+import type { Endpoints, HttpGet } from "./discovery.js";
 import type { HttpPost } from "./oauth.js";
 import { PortBusyError } from "./oauth.js";
 import { LoginSkipped, runLogin as defaultRunLogin, systemOpenBrowser, type LoginDeps } from "./login.js";
@@ -140,6 +140,8 @@ export interface AutoLoginDeps {
   openBrowser?: (url: string) => Promise<void>;
   discover?: (config: WPConfig) => Promise<Endpoints>;
   http?: HttpPost;
+  /** GET for the client document check at login (tests inject it). */
+  httpGet?: HttpGet;
   /** Directory for the cooldown and logged-out markers. */
   stateDir?: string;
   cooldownMs?: number;
@@ -360,6 +362,7 @@ export class AutoLoginManager {
       env: this.deps.env ?? process.env,
       noBrowser: false,
       http: this.deps.http,
+      httpGet: this.deps.httpGet,
       discover: this.deps.discover,
       timeoutMs: this.deps.listenerTimeoutMs,
       signal: ac.signal,

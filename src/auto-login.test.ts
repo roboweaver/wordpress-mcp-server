@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { WPConfig } from "./config.js";
 import type { HttpPost } from "./oauth.js";
+import type { HttpGet } from "./discovery.js";
 import { MemoryTokenStore, type StoredTokens } from "./token-store.js";
 import { markLoggedOut, isLoggedOut, writeLastLaunch } from "./login-state.js";
 import {
@@ -35,7 +36,7 @@ async function setup(over: Partial<WPConfig> = {}) {
   const port = await freePort();
   const SITE = `http://127.0.0.1:${9000 + siteCounter++}`;
   const config = {
-    siteUrl: SITE, authMethod: "oauth", oauthClientId: "cid", oauthScope: "read", oauthRedirectPort: port,
+    siteUrl: SITE, authMethod: "oauth", oauthClientId: `${SITE}/client.json`, oauthScope: "read", oauthRedirectPort: port,
     oauthAutoLogin: true, allowInsecureHttp: true, allowPrivateHosts: true, allowDestructive: false, ...over,
   } as WPConfig;
   const store = new MemoryTokenStore();
@@ -46,6 +47,7 @@ async function setup(over: Partial<WPConfig> = {}) {
     config, store, stateDir: dir, platform: "darwin", env: {}, now: () => NOW, log: (l) => logs.push(l),
     openBrowser: async (url) => { opened.push(url); },
     discover: async () => { discovered.n++; return { authorize: `${SITE}/oauth/authorize/`, token: `${SITE}/oauth/token/` }; },
+    httpGet: (async () => ({ status: 200, data: { redirect_uris: [`http://127.0.0.1:${port}/callback`] }, headers: {} })) as HttpGet,
     http: (async () => ({ status: 200, data: { access_token: "AT-NEW", token_type: "Bearer", expires_in: 3600 } })) as HttpPost,
   });
   const make = (extra: Partial<AutoLoginDeps> = {}) => {

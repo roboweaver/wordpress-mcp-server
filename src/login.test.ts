@@ -4,6 +4,7 @@ import net from "node:net";
 import type { AddressInfo } from "node:net";
 import type { WPConfig } from "./config.js";
 import type { HttpPost } from "./oauth.js";
+import type { HttpGet } from "./discovery.js";
 import { runLogin, runLogout, LoginSkipped, type LoginDeps } from "./login.js";
 import { MemoryTokenStore } from "./token-store.js";
 
@@ -30,7 +31,7 @@ async function setup(tokenStatus = 200) {
   const origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
   const port = await freePort();
   const config = {
-    siteUrl: origin, authMethod: "oauth", oauthClientId: "cid", oauthAuthorizeUrl: `${origin}/oauth/authorize/`,
+    siteUrl: origin, authMethod: "oauth", oauthClientId: `${origin}/client.json`, oauthAuthorizeUrl: `${origin}/oauth/authorize/`,
     oauthTokenUrl: `${origin}/oauth/token/`, oauthRevocationUrl: `${origin}/oauth/revoke/`, oauthScope: "read create", oauthRedirectPort: port, oauthAutoLogin: true, allowInsecureHttp: true, allowPrivateHosts: true, allowDestructive: false,
   } as WPConfig;
   const out: string[] = [];
@@ -45,6 +46,7 @@ async function setup(tokenStatus = 200) {
     },
     env: {},
     noBrowser: false,
+    httpGet: (async () => ({ status: 200, data: { redirect_uris: [`http://127.0.0.1:${port}/callback`] }, headers: {} })) as HttpGet,
   };
   return { config, deps, out, opened: () => opened, port };
 }
@@ -105,6 +107,15 @@ describe("runLogin", () => {
   });
 });
 
+describe("runLogin client document check", () => {
+  it("fails before any browser opens or URL is printed when the document lacks the port", async () => {
+    const s = await setup();
+    s.deps.httpGet = (async () => ({ status: 200, data: { redirect_uris: ["http://127.0.0.1:1/callback"] }, headers: {} })) as HttpGet;
+    await expect(runLogin({ config: s.config, store: new MemoryTokenStore(), deps: s.deps })).rejects.toThrow(/WP_OAUTH_REDIRECT_PORT/);
+    expect(s.opened()).toBe(0);
+    expect(s.out.join("\n")).not.toContain("authorize");
+  });
+});
 describe("runLogin save failure", () => {
   it("revokes the new tokens and throws a sanitized error when saving fails", async () => {
     const s = await setup();
