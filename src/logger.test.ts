@@ -1,8 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync, existsSync, chmodSync, readdirSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync, existsSync, chmodSync, readdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createLogger, defaultLogPath, initLogger, logLine, logLocation, resolveLogPath, sanitizeLogLine } from "./logger.js";
+import { createLogger, fatalStackLine, defaultLogPath, initLogger, logLine, logLocation, resolveLogPath, sanitizeLogLine } from "./logger.js";
 
 let dir: string;
 beforeEach(() => {
@@ -125,5 +125,63 @@ describe("initLogger / logLocation", () => {
     expect(readFileSync(path, "utf8")).toContain("site=https://a.example hi");
     initLogger("https://a.example", { WP_MCP_LOG_FILE: "off" });
     expect(logLocation()).toBe("the server log on stderr");
+  });
+});
+describe("file logging recovery", () => {
+  it("does not latch off after one write error: retries after the backoff and retries after the backoff", () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(new Date("2026-01-01T00:00:00Z"));
+      const sub = join(dir, "sub");
+      const path = join(sub, "server.log");
+      const log = createLogger({ filePath: path, origin: "o", stderr: () => undefined });
+      log("one");
+      rmSync(path);
+      mkdirSync(path); // a directory where the file should be: the write fails with EISDIR
+      log("lost");
+      rmSync(path, { recursive: true });
+      log("still in backoff");
+      expect(existsSync(path)).toBe(false);
+      vi.setSystemTime(new Date("2026-01-01T00:00:06Z"));
+      log("recovered");
+      expect(readFileSync(path, "utf8")).toContain("recovered");
+      expect(readFileSync(path, "utf8")).not.toContain("still in backoff");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+  it("resets dirReady on ENOENT so a deleted directory is recreated", () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(new Date("2026-01-01T00:00:00Z"));
+      const sub = join(dir, "gone");
+      const path = join(sub, "server.log");
+      const log = createLogger({ filePath: path, origin: "o", stderr: () => undefined });
+      log("one");
+      rmSync(sub, { recursive: true, force: true });
+      log("lost"); // ENOENT, skipped
+      vi.setSystemTime(new Date("2026-01-01T00:00:06Z"));
+      log("back");
+      expect(mkdirSyncExists(sub)).toBe(true);
+      expect(readFileSync(path, "utf8")).toContain("back");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+const mkdirSyncExists = (p: string) => existsSync(p);
+describe("fatalStackLine", () => {
+  it("keeps the first frames, sanitized, on one line", () => {
+    const e = new Error("boom");
+    e.stack = "Error: boom\n" + Array.from({ length: 20 }, (_, i) => `    at fn${i} (file:///Users/x/build/index.js:${i}:1)`).join("\n");
+    const line = sanitizeLogLine(fatalStackLine(e));
+    expect(line).toMatch(/^Fatal error stack: Error: boom \| at fn0/);
+    expect(line).toContain("fn5");
+    expect(line).not.toContain("fn6");
+    expect(line).not.toContain("file://");
+    expect(line).not.toContain("\n");
+  });
+  it("handles non-errors", () => {
+    expect(fatalStackLine("x")).toBe("Fatal error stack: (none)");
   });
 });

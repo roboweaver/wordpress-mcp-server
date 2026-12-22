@@ -14,10 +14,12 @@ import { dirname, join } from "node:path";
  * and site origin, so processes for different sites can be told apart). Override the path with WP_MCP_LOG_FILE;
  * set it to "off" (also "false", "none", "0") to disable the file. Directory 0700, file 0600. When the file passes
  * MAX_LOG_BYTES it is renamed to server.log.1 (replacing the previous one) and a new file is started. Appends use
- * O_APPEND with one write per line, so concurrent processes interleave whole lines. No logging failure throws.
+ * O_APPEND with one write per line, so concurrent processes interleave whole lines. A failed file write is retried after a backoff (5 s, doubling to 5 min). No logging failure throws.
  */
 export const LOG_FILE_ENV = "WP_MCP_LOG_FILE";
 export const MAX_LOG_BYTES = 5 * 1024 * 1024;
+const FILE_RETRY_MS = 5_000;
+const MAX_FILE_RETRY_MS = 300_000;
 const MAX_LINE_CHARS = 1000;
 const DISABLE_VALUES = new Set(["off", "false", "none", "0"]);
 
@@ -81,11 +83,24 @@ function ensureDir(dir: string): void {
   mkdirSync(dir, { recursive: true, mode: 0o700 });
 }
 
+/** First few frames of an error's stack, for the log (the sanitizer removes URLs and token-like strings). */
+export function fatalStackLine(error: unknown, maxFrames = 6): string {
+  const stack = error instanceof Error && typeof error.stack === "string" ? error.stack : "";
+  if (!stack) return "Fatal error stack: (none)";
+  return `Fatal error stack: ${stack.split("\n").slice(0, maxFrames + 1).map((l) => l.trim()).join(" | ")}`;
+}
+
 function rotateIfNeeded(path: string, maxBytes: number): void {
   try {
     if (statSync(path).size < maxBytes) return;
   } catch {
     return; // no file yet
+  }
+  try {
+    // Another process may have rotated since the check above; re-check right before the rename so a fresh file is kept.
+    if (statSync(path).size < maxBytes) return;
+  } catch {
+    return;
   }
   try {
     renameSync(path, `${path}.1`);
@@ -99,8 +114,10 @@ export function createLogger(opts: LoggerOptions): Logger {
   const now = opts.now ?? (() => new Date());
   const maxBytes = opts.maxBytes ?? MAX_LOG_BYTES;
   const toStderr = opts.stderr ?? ((l: string) => console.error(l));
-  let fileOk = opts.filePath !== null;
   let dirReady = false;
+  /** After a write error the file is skipped until this time (ms); stderr is unaffected. */
+  let retryAt = 0;
+  let backoffMs = FILE_RETRY_MS;
   const log = (...args: unknown[]): void => {
     let line: string;
     try {
@@ -114,7 +131,7 @@ export function createLogger(opts: LoggerOptions): Logger {
       // stderr closed: ignore
     }
     const path = opts.filePath;
-    if (!path || !fileOk) return;
+    if (!path || Date.now() < retryAt) return;
     try {
       if (!dirReady) {
         ensureDir(dirname(path));
@@ -129,9 +146,12 @@ export function createLogger(opts: LoggerOptions): Logger {
       } catch {
         // ignore
       }
-    } catch {
-      // Unwritable path or full disk: stop trying, stderr still has the line.
-      fileOk = false;
+      backoffMs = FILE_RETRY_MS;
+    } catch (e) {
+      // Transient error (full disk, directory removed): skip the file for a while, then try again. stderr has the line.
+      if ((e as NodeJS.ErrnoException)?.code === "ENOENT") dirReady = false;
+      retryAt = Date.now() + backoffMs;
+      backoffMs = Math.min(backoffMs * 2, MAX_FILE_RETRY_MS);
     }
   };
   return Object.assign(log, { filePath: opts.filePath }) as Logger;
