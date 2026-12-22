@@ -121,6 +121,14 @@ describe("permission refusals", () => {
     expect(await mk([{ data: [] }])({ endpoint: "posts" })).toEqual([]);
     expect(await mk([{ data: [], headers: { "x-wp-total": "5", "x-wp-totalpages": "1" } }])({ endpoint: "posts", params: { page: 3 } })).toEqual([]);
   });
+  it("an offset past the end stays an empty list, while context=edit hidden items still error", async () => {
+    const h = { "x-wp-total": "5", "x-wp-totalpages": "1" };
+    expect(await mk([{ data: [], headers: h }])({ endpoint: "posts", params: { offset: 10 } })).toEqual([]);
+    expect(await mk([{ data: [], headers: h }])({ endpoint: "users", params: { offset: "10", context: "edit" } })).toEqual([]);
+    const e = await mk([{ data: [], headers: h }])({ endpoint: "users", params: { context: "edit", offset: 0 } }).catch((x) => x);
+    expect(e).toBeInstanceOf(WPApiError);
+    expect(e.isPermissionDenied).toBe(true);
+  });
   it("still retries once on 401 and a login-required error is passed through unchanged", async () => {
     const calls: string[] = [];
     const a = { getAuthHeader: async () => "Bearer A", onUnauthorized: async () => { calls.push("refresh"); return "Bearer B"; } } as AuthProvider;

@@ -84,7 +84,9 @@ export function createWPRequester(deps: RequesterDeps) {
       const total = Number(res.headers["x-wp-total"]);
       const pages = Number(res.headers["x-wp-totalpages"]);
       const page = Number(o.params?.page ?? 1);
-      if (Number.isFinite(total) && total > 0 && (!Number.isFinite(pages) || page <= pages)) {
+      // An offset skips items, so an empty page past the end is legitimate even though the total is positive.
+      const offset = Number(o.params?.offset ?? 0);
+      if (!(Number.isFinite(offset) && offset > 0) && Number.isFinite(total) && total > 0 && (!Number.isFinite(pages) || page <= pages)) {
         throw new WPApiError(
           `WordPress reported ${total} item(s) but returned none: the current login may not read them in this context.`,
           200,
