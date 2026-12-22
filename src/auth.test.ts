@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { promises as fsp } from "node:fs";
 import type { WPConfig } from "./config.js";
 import { EndpointError } from "./oauth.js";
-import { AppPasswordProvider, AutoLoginProvider, LoginPendingError, LoginRequiredError, OAuthProvider, TOKEN_CACHE_TTL_MS, type RefreshFn } from "./auth.js";
+import { AppPasswordProvider, AutoLoginProvider, LOCK_STALE_MS, LOCK_WAIT_MS, LoginPendingError, LoginRequiredError, OAuthProvider, TOKEN_CACHE_TTL_MS, type RefreshFn } from "./auth.js";
 import { AutoLoginManager } from "./auto-login.js";
 import { createWPRequester } from "./wp-client.js";
 import { MemoryTokenStore } from "./token-store.js";
@@ -283,6 +283,23 @@ describe("OAuthProvider", () => {
     }
     expect(sleeps).toBeGreaterThan(0);
     expect(sleeps).toBeLessThan(50);
+  });
+  it("caps the lock wait below a typical MCP client timeout and well under the stale threshold", () => {
+    expect(LOCK_WAIT_MS).toBe(45_000);
+    expect(LOCK_WAIT_MS).toBeLessThan(60_000);
+    expect(LOCK_STALE_MS).toBeGreaterThan(60_000);
+  });
+  it("a waiter that gives up with the busy error leaves the holder's lock alone and does not latch login-required", async () => {
+    const lock = join(dir, "oauth.lock");
+    writeFileSync(lock, "holder");
+    store.tokens = { accessToken: "AT", refreshToken: "RT", expiresAt: now - 1 };
+    const p = new OAuthProvider({ config, store, refresh: refreshImpl, discover: async () => ({ authorize: "a", token: "https://example.com/t" }), now: () => now, lockDir: dir, sleep: async () => {}, lockWaitMs: 0 });
+    const err = await p.getAuthHeader().catch((e) => e);
+    expect(err).not.toBeInstanceOf(LoginRequiredError);
+    expect(String(err.message)).toMatch(/busy/);
+    expect(readFileSync(lock, "utf8")).toBe("holder");
+    rmSync(lock);
+    expect(await p.getAuthHeader()).toBe("Bearer NEW");
   });
   it("takes over a stale lock file", async () => {
     const lock = join(dir, "oauth.lock");
