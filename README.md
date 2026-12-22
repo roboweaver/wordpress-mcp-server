@@ -32,22 +32,31 @@ Credentials and the target site URL are **not** part of the tool surface. The si
 - The **IndieAuth** plugin (5.1.0 tested) and the [**`accuweaver-mcp-auth`**](https://github.com/roboweaver/accuweaver-mcp-auth) plugin on the WordPress site
 
 ## Installation
+Install the three pieces in this order: (1) the IndieAuth plugin, (2) the `accuweaver-mcp-auth` plugin, (3) this server. Steps 1 and 2 are WordPress plugins (see [WordPress configuration](#wordpress-configuration)); this section covers step 3.
 
-1. Clone this repository:
+### From a release (recommended)
+1. Download the tarball and checksum from the [latest release](https://github.com/roboweaver/wordpress-mcp-server/releases/latest):
    ```bash
-   git clone [repository-url]
-   cd wordpress-mcp-server
+   curl -LO https://github.com/roboweaver/wordpress-mcp-server/releases/latest/download/wordpress-mcp-server.tar.gz
+   curl -LO https://github.com/roboweaver/wordpress-mcp-server/releases/latest/download/SHA256SUMS
+   shasum -a 256 -c SHA256SUMS --ignore-missing
    ```
-2. Install dependencies:
+   To pin a version, download `wordpress-mcp-server-X.Y.Z.tar.gz` from that release instead.
+2. Extract and install the production dependencies (Node.js 20+):
    ```bash
-   npm install
+   tar -xzf wordpress-mcp-server.tar.gz
+   cd wordpress-mcp-server-X.Y.Z
+   npm ci --omit=dev
    ```
-   In CI, prefer `npm ci` for a reproducible install from the lockfile.
-3. Build the server:
-   ```bash
-   npm run build
-   ```
+3. Point your MCP configuration at `build/index.js` (see [MCP configuration](#mcp-configuration)).
 
+### From source
+```bash
+git clone https://github.com/roboweaver/wordpress-mcp-server.git
+cd wordpress-mcp-server
+npm ci
+npm run build
+```
 ## WordPress configuration
 1. Install and activate the **IndieAuth** plugin (slug `indieauth`, 5.1.0 tested). It is open source and acts as the OAuth 2.0 server with PKCE, refresh tokens and token revocation. No client registration or secret is needed: IndieAuth clients are public and identified by a URL.
 2. Install and activate **`accuweaver-mcp-auth`** from [roboweaver/accuweaver-mcp-auth](https://github.com/roboweaver/accuweaver-mcp-auth): download <https://github.com/roboweaver/accuweaver-mcp-auth/releases/latest/download/accuweaver-mcp-auth.zip> and upload it under **Plugins → Add New → Upload Plugin** (choose "Replace current with uploaded" when updating). It requires IndieAuth and does nothing but show an admin notice if IndieAuth is inactive. It:
@@ -249,6 +258,8 @@ Unit tests cover target validation / SSRF guard (`validateTarget`), configuratio
 
 The plugin is versioned and released in [roboweaver/accuweaver-mcp-auth](https://github.com/roboweaver/accuweaver-mcp-auth); see its README.
 
+## Releasing the server
+Set `version` in `package.json`, merge, then push a tag `vX.Y.Z` that matches it. The Release workflow builds, tests, and publishes `wordpress-mcp-server-X.Y.Z.tar.gz`, a version-less `wordpress-mcp-server.tar.gz`, and `SHA256SUMS`. It fails if the tag and `package.json` version differ.
 ## License
 
 This project is licensed under the ISC License.
