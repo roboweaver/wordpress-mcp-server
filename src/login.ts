@@ -24,6 +24,11 @@ export interface LoginDeps {
   timeoutMs?: number;
   /** Aborting cancels a pending login and releases the loopback port. */
   signal?: AbortSignal;
+  /**
+   * Read-only skip check run before the port is bound and before the client document is fetched. Throw LoginSkipped
+   * when this attempt is not needed, so a skipped attempt makes no request. Must not write any launch marker.
+   */
+  precheck?: () => Promise<void>;
   /** Awaited first in onListening (port already bound). Throw LoginSkipped to abort before any browser opens. */
   beforeLaunch?: () => Promise<void>;
   /** Called after the tokens were saved successfully. */
@@ -50,6 +55,10 @@ export async function runLogin({ config, store, deps }: { config: WPConfig; stor
   const clientSecret = storedSecret ?? envSecret ?? null;
   const secretIsNew = !storedSecret && !!envSecret;
 
+  // Before the port is bound and before beforeLaunch writes the launch marker, so a slow or failing document neither
+  // holds the port nor counts as a launch. A skipped attempt (valid tokens, cooldown) returns here with no request.
+  await deps.precheck?.();
+  await checkClientDocument(config, { http: deps.httpGet, log: deps.log });
   const { verifier, challenge } = generatePkce();
   const state = generateState();
   const authorizeUrl = buildAuthorizeUrl(config, endpoints.authorize, state, challenge);
@@ -61,8 +70,6 @@ export async function runLogin({ config, store, deps }: { config: WPConfig; stor
     signal: deps.signal,
     onListening: async () => {
       await deps.beforeLaunch?.();
-      // After beforeLaunch so a skipped attempt (valid tokens, cooldown) makes no request: one fetch per login attempt.
-      await checkClientDocument(config, { http: deps.httpGet, log: deps.log });
       deps.log("Open this URL to log in to WordPress:");
       deps.log(authorizeUrl);
       if (!deps.noBrowser) {

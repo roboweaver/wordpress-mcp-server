@@ -8,7 +8,7 @@ import type { WPConfig } from "./config.js";
 import type { HttpPost } from "./oauth.js";
 import type { HttpGet } from "./discovery.js";
 import { MemoryTokenStore, type StoredTokens } from "./token-store.js";
-import { markLoggedOut, isLoggedOut, writeLastLaunch } from "./login-state.js";
+import { markLoggedOut, isLoggedOut, writeLastLaunch, readLastLaunch } from "./login-state.js";
 import {
   AutoLoginManager, assessTokens, confirmWithClient, runLoginTool, guiOpenBrowser, validateOpenUrl, PENDING_STATUSES, STARTUP_REFRESH_GRACE_MS, MIN_PROMPT_INTERVAL_MS,
   type AutoLoginDeps,
@@ -214,6 +214,25 @@ describe("AutoLoginManager.requestLogin", () => {
     expect(Date.now() - t0).toBeLessThan(2000);
     expect(r.status).toBe("starting");
     expect(PENDING_STATUSES).toContain(r.status);
+  });
+  it("makes no client document request when the attempt is skipped as valid", async () => {
+    const s = await setup();
+    let calls = 0;
+    s.store.load = async () => (++calls === 1 ? null : { accessToken: "AT-OTHER", expiresAt: NOW + 3_600_000 });
+    const httpGet = vi.fn();
+    const r = await s.make({ httpGet: httpGet as unknown as HttpGet }).requestLogin("tool");
+    expect(r.status).toBe("valid");
+    expect(httpGet).not.toHaveBeenCalled();
+  });
+  it("a client document mismatch fails, writes no launch marker and does not extend the cooldown", async () => {
+    const s = await setup();
+    const bad = (async () => ({ status: 200, data: { redirect_uris: ["http://127.0.0.1:1/callback"] }, headers: {} })) as HttpGet;
+    const m = s.make({ httpGet: bad });
+    expect((await m.requestLogin("tool")).status).toBe("failed");
+    expect(await readLastLaunch(s.config.siteUrl, dir)).toBeNull();
+    expect(await portFree(s.port)).toBe(true);
+    // The in-process cooldown was cleared, so a second request tries again instead of reporting cooldown.
+    expect((await m.requestLogin("tool")).status).toBe("failed");
   });
   it("reports valid and opens nothing when tokens appeared before the launch", async () => {
     const s = await setup();

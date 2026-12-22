@@ -1,4 +1,4 @@
-import { describe, it, expect, afterEach } from "vitest";
+import { describe, it, expect, afterEach, vi } from "vitest";
 import http from "node:http";
 import net from "node:net";
 import type { AddressInfo } from "node:net";
@@ -114,6 +114,30 @@ describe("runLogin client document check", () => {
     await expect(runLogin({ config: s.config, store: new MemoryTokenStore(), deps: s.deps })).rejects.toThrow(/WP_OAUTH_REDIRECT_PORT/);
     expect(s.opened()).toBe(0);
     expect(s.out.join("\n")).not.toContain("authorize");
+  });
+  it("does not bind the loopback port or run beforeLaunch when the document check fails", async () => {
+    const s = await setup();
+    s.deps.httpGet = (async () => ({ status: 200, data: { redirect_uris: ["http://127.0.0.1:1/callback"] }, headers: {} })) as HttpGet;
+    const beforeLaunch = vi.fn(async () => undefined);
+    s.deps.beforeLaunch = beforeLaunch;
+    await expect(runLogin({ config: s.config, store: new MemoryTokenStore(), deps: s.deps })).rejects.toThrow(/WP_OAUTH_REDIRECT_PORT/);
+    expect(beforeLaunch).not.toHaveBeenCalled();
+  });
+  it("makes no request when the precheck skips the attempt", async () => {
+    const s = await setup();
+    const httpGet = vi.fn();
+    s.deps.httpGet = httpGet as unknown as HttpGet;
+    s.deps.precheck = async () => { throw new LoginSkipped(); };
+    await expect(runLogin({ config: s.config, store: new MemoryTokenStore(), deps: s.deps })).rejects.toBeInstanceOf(LoginSkipped);
+    expect(httpGet).not.toHaveBeenCalled();
+  });
+  it("fetches the client document once per login", async () => {
+    const s = await setup();
+    const inner = s.deps.httpGet!;
+    const httpGet = vi.fn(inner);
+    s.deps.httpGet = httpGet as unknown as HttpGet;
+    await runLogin({ config: s.config, store: new MemoryTokenStore(), deps: s.deps });
+    expect(httpGet).toHaveBeenCalledTimes(1);
   });
 });
 describe("runLogin save failure", () => {
