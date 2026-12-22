@@ -325,6 +325,14 @@ describe("LoginRequiredError and AutoLoginProvider", () => {
       expect(err.message).toMatch(/Not logged in to WordPress.*login$/);
     }
   });
+  it("uses the manager's reason message for blocked statuses", async () => {
+    for (const status of ["disabled", "logged-out", "unsupported", "failed"]) {
+      const err = await new AutoLoginProvider(provider(), login(status, `reason ${status}`)).getAuthHeader().catch((e) => e as Error);
+      expect(err).toBeInstanceOf(LoginRequiredError);
+      expect(err).not.toBeInstanceOf(LoginPendingError);
+      expect(err.message).toBe(`reason ${status}`);
+    }
+  });
   it("keeps the original error when the manager throws", async () => {
     const m = { requestLogin: vi.fn(async () => { throw new Error("boom"); }) };
     await expect(new AutoLoginProvider(provider(), m).getAuthHeader()).rejects.toThrow(/Not logged in/);

@@ -110,7 +110,8 @@ On macOS the server starts the login itself, so Reconnect in your MCP client tak
 - **Tool calls never wait for you.** They return within 15 s: "A WordPress login page was opened in your browser. Approve it, then retry this request." After you approve, the next call works without restarting the server.
 - **Single flight.** The fixed loopback port 53682 is the guard: the one process that binds it opens the browser, the others report that another login is in progress. If the port is shared by a login for another site, that login is reported as in progress too.
 - **Cooldown.** One automatic launch per site every 120 s, across processes. Reconnecting again inside that window opens nothing; run the `login` command to retry immediately.
-- **Logout marker.** `logout` writes a marker in `~/.wordpress-mcp`; while it exists no automatic login starts. A successful `login` removes it. After an explicit logout, run `login`.
+- **Logout marker.** `logout` writes a marker in `~/.wordpress-mcp`; while it exists no automatic login starts. A successful `login` removes it. After an explicit logout, use the `login` tool or run the `login` command. Tool replies say why no login page opened: you logged out with `logout`, automatic login is off (`WP_OAUTH_AUTO_LOGIN=false`), the platform is not macOS, a login is already pending, no browser could be opened, or one started a moment ago.
+- **`login` tool.** An explicit request that opens the browser login even after `logout` and even with `WP_OAUTH_AUTO_LOGIN=false` (calling it is consent). The model is told to call it only when you ask to log in or a tool reported that login is required. It returns within 15 s without waiting for you, uses the same port 53682 guard (parallel servers open at most one browser), clears the logout marker after a successful login, and ignores the 120 s cooldown but not a 10 s minimum gap between launches. If you are already logged in it says so and opens nothing; the optional `force` argument logs in again. It never returns the login URL.
 - **No GUI.** With `SSH_CONNECTION`, `SSH_CLIENT` or `SSH_TTY` set, or when `open` fails, no browser is opened and the reply tells you to run the `login` command. The listener stays on port 53682 until it times out (5 minutes) or the server exits, so a terminal `login` reports "port busy" until then.
 - **URL elicitation fallback.** If no browser could be opened and the MCP client declared URL-mode elicitation support, the server asks the client to show the login URL (20 s timeout, errors ignored). Clients without support get only the normal reply.
 - **Cleanup.** A pending login is cancelled when the client closes stdin.
@@ -148,6 +149,11 @@ Add the server to your MCP settings. No credential goes in `env`; log in once wi
 ## Available tools
 
 Tools take only domain parameters (such as `postId`, `perPage`, `userId`). Site URL and credentials come from configuration, not from tool arguments.
+
+### Login
+| Tool    | Description                                                                                          |
+| ------- | ---------------------------------------------------------------------------------------------------- |
+| `login` | Open the WordPress login page in your browser (optional `force` to log in again). Only on request. |
 
 ### User management
 | Tool          | Description                                                        |

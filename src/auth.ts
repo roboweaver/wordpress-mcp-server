@@ -6,7 +6,7 @@ import type { WPConfig } from "./config.js";
 import type { StoredTokens, TokenStore } from "./token-store.js";
 import { refreshTokens as defaultRefresh, EndpointError, type TokenResult } from "./oauth.js";
 import { discoverEndpoints, type Endpoints } from "./discovery.js";
-import { PENDING_STATUSES, type AutoLoginManager } from "./auto-login.js";
+import { BLOCKED_STATUSES, PENDING_STATUSES, type AutoLoginManager } from "./auto-login.js";
 
 export interface AuthProvider {
   /** Authorization header value for the next request. May throw LoginRequiredError. */
@@ -46,6 +46,8 @@ export class AutoLoginProvider implements AuthProvider {
     if (!(e instanceof LoginRequiredError) || e instanceof LoginPendingError) throw e;
     const r = await this.manager.requestLogin("tool").catch(() => null);
     if (r && PENDING_STATUSES.includes(r.status) && r.message) throw new LoginPendingError(r.message);
+    // Tell the user why no login page opened (logged out, auto login off, unsupported); the text has no secrets or URLs.
+    if (r && BLOCKED_STATUSES.includes(r.status) && r.message) throw new LoginRequiredError(r.message);
     throw e;
   }
   async getAuthHeader(): Promise<string> {

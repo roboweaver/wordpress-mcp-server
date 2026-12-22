@@ -10,6 +10,8 @@ import { clearLoggedOut, defaultStateDir, isLoggedOut, readLastLaunch, writeLast
 export const STARTUP_REFRESH_GRACE_MS = 600_000;
 export const COOLDOWN_MS = 120_000;
 export const LAUNCH_WAIT_MS = 15_000;
+/** An explicit login request skips the cooldown but not this minimum gap between launches (across processes). */
+export const MIN_EXPLICIT_INTERVAL_MS = 10_000;
 const EXPIRY_SKEW_MS = 60_000;
 export type TokenAssessment = "valid" | "refreshable" | "dead";
 /**
@@ -62,6 +64,8 @@ export type AutoLoginStatus =
   | "valid"
   | "failed"
   | "disabled"
+  | "unsupported"
+  | "logged-in"
   | "logged-out";
 export interface AutoLoginResult {
   status: AutoLoginStatus;
@@ -69,6 +73,8 @@ export interface AutoLoginResult {
   message?: string;
 }
 export const PENDING_STATUSES: readonly AutoLoginStatus[] = ["opened", "starting", "pending-elsewhere", "cooldown", "no-browser", "valid"];
+/** Statuses where no login was started and the message explains why. */
+export const BLOCKED_STATUSES: readonly AutoLoginStatus[] = ["disabled", "unsupported", "logged-out", "failed"];
 function loginCommand(): string {
   const script = process.argv[1] ? resolve(process.argv[1]) : "<path>/build/index.js";
   return `node ${script} login`;
@@ -86,6 +92,20 @@ function messageFor(status: AutoLoginStatus): string | undefined {
       return `A WordPress login is waiting, but no browser could be opened from this session. Run in a terminal: ${loginCommand()}`;
     case "valid":
       return "You are logged in to WordPress now. Retry this request.";
+    case "logged-out":
+      return (
+        "You logged out of this WordPress site with the logout command, so the server will not open a login page by itself. " +
+        `To sign in again, use the login tool, or run: ${loginCommand()}`
+      );
+    case "disabled":
+      return (
+        "Automatic WordPress login is turned off (WP_OAUTH_AUTO_LOGIN=false), so no login page was opened. " +
+        `To sign in, use the login tool, or run: ${loginCommand()}`
+      );
+    case "unsupported":
+      return `Automatic WordPress login only works on macOS, so no login page was opened. Run in a terminal: ${loginCommand()}`;
+    case "failed":
+      return `The WordPress login could not be started (see the server log on stderr). Try the login tool again, or run: ${loginCommand()}`;
     default:
       return undefined;
   }
@@ -144,12 +164,16 @@ export class AutoLoginManager {
       return null;
     }
   }
+  private isDarwin(): boolean {
+    return (this.deps.platform ?? process.platform) === "darwin";
+  }
   /** Gates shared by both triggers. Returns a result when auto login must not run. */
   private async gate(): Promise<AutoLoginResult | null> {
     const { config } = this.deps;
-    if (!config.oauthAutoLogin || config.authMethod !== "oauth") return { status: "disabled" };
-    if ((this.deps.platform ?? process.platform) !== "darwin") return { status: "disabled" };
-    if (await isLoggedOut(config.siteUrl, this.stateDir)) return { status: "logged-out" };
+    if (config.authMethod !== "oauth") return { status: "disabled" };
+    if (!config.oauthAutoLogin) return this.result("disabled");
+    if (!this.isDarwin()) return this.result("unsupported");
+    if (await isLoggedOut(config.siteUrl, this.stateDir)) return this.result("logged-out");
     return null;
   }
   /**
@@ -172,12 +196,43 @@ export class AutoLoginManager {
     if (this.lastAttemptAt !== null && now - this.lastAttemptAt < this.cooldownMs) return this.result("cooldown");
     this.lastAttemptAt = now;
     const trigger = await this.loadTokens();
-    return this.launch(reason, trigger?.accessToken);
+    return this.launch(reason, trigger?.accessToken, this.cooldownMs);
+  }
+  /**
+   * Explicit user request (the login tool). Ignores the logged-out marker, the cooldown and WP_OAUTH_AUTO_LOGIN
+   * (calling it is consent), but keeps the single-flight port guard and a short minimum interval between launches.
+   * Returns within launchWaitMs and never waits for the user.
+   */
+  async loginNow(opts: { force?: boolean } = {}): Promise<AutoLoginResult> {
+    const { config } = this.deps;
+    if (config.authMethod !== "oauth") {
+      return { status: "disabled", message: "Login applies to WP_AUTH_METHOD=oauth only; this server uses an application password." };
+    }
+    if (!this.isDarwin()) return this.result("unsupported");
+    if (this.pending) return this.result(this.pending.status);
+    const tokens = await this.loadTokens();
+    if (
+      !opts.force &&
+      assessTokens(tokens, this.now(), { hasEndpointOverrides: this.hasEndpointOverrides }) !== "dead"
+    ) {
+      return {
+        status: "logged-in",
+        message: "Already logged in to WordPress, so no login page was opened. Set force to true only if the user wants to log in again.",
+      };
+    }
+    const now = this.now();
+    if (this.lastAttemptAt !== null && now - this.lastAttemptAt < MIN_EXPLICIT_INTERVAL_MS) return this.result("cooldown");
+    this.lastAttemptAt = now;
+    return this.launch("explicit", tokens?.accessToken, MIN_EXPLICIT_INTERVAL_MS);
   }
   cancel(): void {
     this.abort?.abort();
   }
-  private launch(reason: "startup" | "tool", triggerAccessToken: string | undefined): Promise<AutoLoginResult> {
+  private launch(
+    reason: "startup" | "tool" | "explicit",
+    triggerAccessToken: string | undefined,
+    minIntervalMs: number
+  ): Promise<AutoLoginResult> {
     const { config, store } = this.deps;
     const ac = new AbortController();
     this.abort = ac;
@@ -208,7 +263,7 @@ export class AutoLoginManager {
           throw new Skip("valid");
         }
         const last = await readLastLaunch(config.siteUrl, this.stateDir);
-        if (last !== null && this.now() - last < this.cooldownMs) throw new Skip("cooldown");
+        if (last !== null && this.now() - last < minIntervalMs) throw new Skip("cooldown");
         await writeLastLaunch(config.siteUrl, this.now(), this.stateDir);
       },
       openBrowser: async (url) => {
@@ -218,7 +273,7 @@ export class AutoLoginManager {
         } catch {
           decide("no-browser");
           this.log("Could not open a browser automatically; open the login URL above manually or run the login command.");
-          if (reason === "tool" && this.deps.elicit) await this.deps.elicit(url).catch(() => undefined);
+          if (reason !== "startup" && this.deps.elicit) await this.deps.elicit(url).catch(() => undefined);
         }
       },
       onLoggedIn: () => clearLoggedOut(config.siteUrl, this.stateDir),

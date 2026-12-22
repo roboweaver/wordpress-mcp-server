@@ -180,6 +180,27 @@ async function makeWPRequest<T>(opts: {
 }): Promise<T> {
   return wpRequester<T>(opts);
 }
+// ================ LOGIN TOOL ================
+// Set by main() for OAuth mode; null with application passwords.
+let loginManager: AutoLoginManager | null = null;
+server.tool(
+  "login",
+  "Open the WordPress login page in the user's browser. Call this ONLY when the user asks to log in to WordPress, or when another tool reported that login is required (for example after the user ran the logout command). Do not call it otherwise. It returns right away; the user must approve in the browser, then you retry the original request. The reply never contains the login URL.",
+  {
+    force: z.boolean().optional().default(false).describe("Log in again even if already logged in. Only when the user explicitly asks to re-login."),
+  },
+  async ({ force }) => {
+    if (!loginManager) {
+      return { content: [{ type: "text", text: "Login is not needed: this server uses an application password (WP_AUTH_METHOD=app-password)." }] };
+    }
+    try {
+      const r = await loginManager.loginNow({ force });
+      return { content: [{ type: "text", text: r.message ?? "The WordPress login could not be started. See the server log on stderr." }] };
+    } catch {
+      return { content: [{ type: "text", text: "The WordPress login could not be started. See the server log on stderr." }] };
+    }
+  }
+);
 // ================ USER TOOLS ================
 
 // Get Users with advanced filtering
@@ -2016,8 +2037,10 @@ async function main() {
         }
       },
     });
+    loginManager = manager;
     const oauth = new OAuthProvider({ config, store });
-    auth = config.oauthAutoLogin ? new AutoLoginProvider(oauth, manager) : oauth;
+    // Always wrapped: the manager supplies the reason message when automatic login is off or blocked.
+    auth = new AutoLoginProvider(oauth, manager);
   }
   wpRequester = createWPRequester({ config, auth });
   const transport = new StdioServerTransport();

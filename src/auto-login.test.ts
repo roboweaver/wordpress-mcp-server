@@ -7,7 +7,7 @@ import { join } from "node:path";
 import type { WPConfig } from "./config.js";
 import type { HttpPost } from "./oauth.js";
 import { MemoryTokenStore, type StoredTokens } from "./token-store.js";
-import { markLoggedOut, isLoggedOut } from "./login-state.js";
+import { markLoggedOut, isLoggedOut, writeLastLaunch } from "./login-state.js";
 import {
   AutoLoginManager, assessTokens, guiOpenBrowser, validateOpenUrl, PENDING_STATUSES, STARTUP_REFRESH_GRACE_MS,
   type AutoLoginDeps,
@@ -271,7 +271,7 @@ describe("suppression", () => {
   });
   it("non-darwin platforms and app-password mode are skipped", async () => {
     const s = await setup();
-    expect((await s.make({ platform: "linux" }).requestLogin("tool")).status).toBe("disabled");
+    expect((await s.make({ platform: "linux" }).requestLogin("tool")).status).toBe("unsupported");
     const p = await setup({ authMethod: "app-password" });
     expect((await p.make().requestLogin("tool")).status).toBe("disabled");
     expect(s.opened.length + p.opened.length).toBe(0);
@@ -284,6 +284,129 @@ describe("suppression", () => {
     const state = new URL(s.opened[0]).searchParams.get("state");
     await fetch(`http://127.0.0.1:${s.port}/callback?code=thecode&state=${state}`);
     await vi.waitFor(async () => expect(await isLoggedOut(s.config.siteUrl, dir)).toBe(false));
+  });
+});
+describe("reason messages", () => {
+  const noSecrets = (m?: string) => { expect(m).toBeTruthy(); expect(m).not.toMatch(/https?:\/\/|code=|token/i); };
+  it("logged-out says the user logged out and names the login tool and the CLI command", async () => {
+    const s = await setup();
+    await markLoggedOut(s.config.siteUrl, dir);
+    const r = await s.make().requestLogin("tool");
+    expect(r.message).toMatch(/logged out .*logout command/);
+    expect(r.message).toMatch(/will not open a login page by itself/);
+    expect(r.message).toMatch(/login tool/);
+    expect(r.message).toMatch(/node .* login/);
+    noSecrets(r.message);
+  });
+  it("auto login disabled names WP_OAUTH_AUTO_LOGIN=false", async () => {
+    const s = await setup({ oauthAutoLogin: false });
+    const r = await s.make().requestLogin("tool");
+    expect(r.message).toMatch(/WP_OAUTH_AUTO_LOGIN=false/);
+    noSecrets(r.message);
+  });
+  it("non-macOS says macOS only", async () => {
+    const s = await setup();
+    const r = await s.make({ platform: "linux" }).requestLogin("tool");
+    expect(r.message).toMatch(/only works on macOS/);
+    noSecrets(r.message);
+  });
+  it("cooldown, no-browser and pending-elsewhere keep distinct messages", async () => {
+    const s = await setup();
+    let now = NOW;
+    const a = s.make({ now: () => now });
+    expect((await a.requestLogin("tool")).message).toMatch(/opened in your browser/);
+    expect((await s.make({ now: () => now }).requestLogin("tool")).message).toMatch(/already in progress/);
+    a.cancel();
+    await sleep(50);
+    now += 30_000;
+    const c = await s.make({ now: () => now }).requestLogin("tool");
+    expect(c.status).toBe("cooldown");
+    expect(c.message).toMatch(/started a moment ago/);
+    const n = await setup();
+    const r = await n.make({ openBrowser: async () => { throw new Error("x"); } }).requestLogin("tool");
+    expect(r.message).toMatch(/no browser could be opened/);
+  });
+  it("failed has a message without secrets", async () => {
+    const s = await setup();
+    const r = await s.make({ discover: async () => { throw new Error("secret-detail"); } }).requestLogin("tool");
+    expect(r.status).toBe("failed");
+    expect(r.message).not.toMatch(/secret-detail/);
+    noSecrets(r.message);
+  });
+});
+describe("AutoLoginManager.loginNow (login tool)", () => {
+  it("opens despite the logged-out marker and clears it on success", async () => {
+    const s = await setup();
+    await markLoggedOut(s.config.siteUrl, dir);
+    const m = s.make();
+    const r = await m.loginNow();
+    expect(r.status).toBe("opened");
+    expect(r.message).not.toMatch(/https?:\/\//);
+    expect(s.opened).toHaveLength(1);
+    expect(await isLoggedOut(s.config.siteUrl, dir)).toBe(true);
+    const state = new URL(s.opened[0]).searchParams.get("state");
+    await fetch(`http://127.0.0.1:${s.port}/callback?code=thecode&state=${state}`);
+    await vi.waitFor(async () => expect(await isLoggedOut(s.config.siteUrl, dir)).toBe(false));
+  });
+  it("works when WP_OAUTH_AUTO_LOGIN=false", async () => {
+    const s = await setup({ oauthAutoLogin: false });
+    expect((await s.make().loginNow()).status).toBe("opened");
+  });
+  it("opens no browser when already logged in, unless force is set", async () => {
+    const s = await setup();
+    s.store.tokens = { accessToken: "AT", expiresAt: NOW + 3_600_000 };
+    const r = await s.make().loginNow();
+    expect(r.status).toBe("logged-in");
+    expect(r.message).toMatch(/Already logged in/);
+    expect(s.opened).toHaveLength(0);
+    expect(await portFree(s.port)).toBe(true);
+    expect((await s.make().loginNow({ force: true })).status).toBe("opened");
+  });
+  it("a pending login gets the prompt reply and no second browser", async () => {
+    const s = await setup();
+    const m = s.make();
+    await m.loginNow();
+    const r = await m.loginNow();
+    expect(r.status).toBe("opened");
+    expect(r.message).toMatch(/Approve it/);
+    expect(s.opened).toHaveLength(1);
+  });
+  it("two processes open exactly one browser; the other reports pending-elsewhere", async () => {
+    const s = await setup();
+    const [a, b] = [s.make(), s.make()];
+    const rs = await Promise.all([a.loginNow(), b.loginNow()]);
+    expect(rs.map((r) => r.status).sort()).toEqual(["opened", "pending-elsewhere"]);
+    expect(s.opened).toHaveLength(1);
+  });
+  it("bypasses the 120 s cooldown but enforces the minimum interval across processes", async () => {
+    const s = await setup();
+    let now = NOW;
+    await writeLastLaunch(s.config.siteUrl, now - 5_000, dir);
+    const m = s.make({ now: () => now });
+    expect((await m.loginNow()).status).toBe("cooldown");
+    expect(s.opened).toHaveLength(0);
+    expect(await portFree(s.port)).toBe(true);
+    now += 25_000; // 30 s since the last launch: inside the 120 s cooldown, past the minimum interval
+    expect((await m.requestLogin("tool")).status).toBe("cooldown");
+    expect((await m.loginNow()).status).toBe("opened");
+    expect(s.opened).toHaveLength(1);
+  });
+  it("enforces the minimum interval in-process and does not loop", async () => {
+    const s = await setup();
+    const now = NOW;
+    const m = s.make({ now: () => now });
+    await m.loginNow();
+    m.cancel();
+    await sleep(50);
+    expect((await m.loginNow()).status).toBe("cooldown");
+    expect(s.opened).toHaveLength(1);
+  });
+  it("is skipped on non-macOS and in app-password mode", async () => {
+    const s = await setup();
+    expect((await s.make({ platform: "linux" }).loginNow()).status).toBe("unsupported");
+    const p = await setup({ authMethod: "app-password" });
+    expect((await p.make().loginNow()).message).toMatch(/application password/);
+    expect(s.opened.length + p.opened.length).toBe(0);
   });
 });
 describe("elicitation fallback", () => {
