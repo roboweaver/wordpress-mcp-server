@@ -1,0 +1,63 @@
+name: Release
+on:
+  push:
+    tags:
+      - "v*.*.*"
+permissions:
+  contents: read
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # create the GitHub release and upload assets
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 20
+          cache: npm
+      - name: Verify tag matches package.json version
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          if ! [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Tag '$TAG' is not vMAJOR.MINOR.PATCH" >&2; exit 1
+          fi
+          PKG="$(node -p "require('./package.json').version")"
+          if [ "$TAG" != "v$PKG" ]; then
+            echo "Tag $TAG does not match package.json version $PKG" >&2; exit 1
+          fi
+          echo "VERSION=$PKG" >> "$GITHUB_ENV"
+      - run: npm ci
+      - run: npm run build
+      - run: npm test
+      - name: Package tarball
+        run: |
+          NAME="wordpress-mcp-server-${VERSION}"
+          mkdir -p "dist/${NAME}"
+          cp -R build package.json package-lock.json README.md LICENSE "dist/${NAME}/"
+          tar -C dist -czf "dist/${NAME}.tar.gz" "${NAME}"
+          cp "dist/${NAME}.tar.gz" dist/wordpress-mcp-server.tar.gz
+          cd dist
+          sha256sum "${NAME}.tar.gz" wordpress-mcp-server.tar.gz > SHA256SUMS
+          cat SHA256SUMS
+      - name: Smoke-test the tarball install
+        run: |
+          mkdir smoke && tar -C smoke -xzf dist/wordpress-mcp-server.tar.gz
+          cd "smoke/wordpress-mcp-server-${VERSION}"
+          npm ci --omit=dev
+          test -f build/index.js
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          gh release create "$TAG" \
+            "dist/wordpress-mcp-server-${VERSION}.tar.gz" \
+            dist/wordpress-mcp-server.tar.gz \
+            dist/SHA256SUMS \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "$TAG" \
+            --generate-notes
