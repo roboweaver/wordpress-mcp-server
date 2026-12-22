@@ -49,9 +49,11 @@ export function sanitizeLogLine(input: string): string {
     .replace(/\b[a-z][a-z0-9+.-]*:\/\/[^\s"'<>)]*/gi, "[url]")
     .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]+/gi, "Bearer [redacted]")
     .replace(/\b(access_token|refresh_token|token|code|code_verifier|client_secret|password|secret|state|authorization)(["']?\s*[=:]\s*)("[^"]*"|'[^']*'|[^\s,;&]+)/gi, "$1$2[redacted]")
-    // Whitespace-separated form ("token abc123"): only a value that looks like a secret (letters and digits mixed, or
-    // long) is replaced, so "token refresh" and "code 44" stay readable.
-    .replace(/\b(access_token|refresh_token|token|code|code_verifier|client_secret|password|secret|authorization)(\s+)([A-Za-z0-9._~+/=-]{6,})/gi, (m, k: string, sp: string, v: string) =>
+    // Whitespace-separated form. After the strongest keys the value is always redacted; after the ambiguous words
+    // (token, code, secret) only a value that looks like a secret (letters and digits mixed, or long) is, so
+    // "token refresh" and "code 44" stay readable.
+    .replace(/\b(access_token|refresh_token|code_verifier|client_secret|password|authorization)(\s+)([A-Za-z0-9._~+/=-]{6,})/gi, "$1$2[redacted]")
+    .replace(/\b(token|code|secret)(\s+)([A-Za-z0-9._~+/=-]{6,})/gi, (m, k: string, sp: string, v: string) =>
       looksSecret(v) ? `${k}${sp}[redacted]` : m
     )
     .replace(new RegExp(`\\b[A-Za-z0-9_-]{${GENERIC_SECRET_MIN_CHARS},}\\b`, "g"), "[redacted]")

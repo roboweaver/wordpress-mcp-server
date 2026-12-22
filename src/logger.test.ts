@@ -63,6 +63,15 @@ describe("createLogger", () => {
     expect(sanitizeLogLine(ok)).toBe(ok);
   });
 
+  it("always redacts the value after the strongest keys, even short all-letter or all-digit values", () => {
+    const out = sanitizeLogLine("access_token abcdefgh refresh_token 12345678 client_secret hunter password swordfish code_verifier abcdefgh authorization Basic123");
+    for (const bad of ["abcdefgh", "12345678", "hunter", "swordfish", "Basic123"]) expect(out).not.toContain(bad);
+    expect(out).toContain("access_token [redacted]");
+  });
+  it("keeps the heuristic for the ambiguous words token, code and secret", () => {
+    const ok = "token refresh needed; code 123456 returned; secret rotation planned";
+    expect(sanitizeLogLine(ok)).toBe(ok);
+  });
   it("stats and chmods rarely: not on every write", () => {
     const path = join(dir, "server.log");
     const log = createLogger({ filePath: path, origin: "o", stderr: () => undefined });
