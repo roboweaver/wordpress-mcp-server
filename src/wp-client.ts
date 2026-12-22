@@ -19,7 +19,29 @@ export type HttpClient = (config: {
   params: any;
   timeout?: number;
   maxContentLength?: number;
-}) => Promise<{ data: any }>;
+}) => Promise<{ data: any; headers?: Record<string, unknown> }>;
+
+/**
+ * A WordPress REST failure with only sanitized fields (status, short error code, first endpoint segment).
+ * `hidden` marks a 200 response with an empty list although X-WP-Total says items exist: WordPress drops items
+ * the current token may not read (for example users with context=edit when the scope lacks edit_users).
+ */
+export class WPApiError extends Error {
+  constructor(
+    message: string,
+    readonly status: number | undefined,
+    readonly code: string | undefined,
+    readonly endpoint: string,
+    readonly hidden = false
+  ) {
+    super(message);
+    this.name = "WPApiError";
+  }
+  /** 401/403, or items hidden by permissions. */
+  get isPermissionDenied(): boolean {
+    return this.hidden || this.status === 401 || this.status === 403;
+  }
+}
 
 export interface RequesterDeps {
   config: WPConfig;
@@ -55,6 +77,25 @@ export function createWPRequester(deps: RequesterDeps) {
     });
   }
 
+  /** Returns the body, or throws WPApiError when a list came back empty although WordPress counts items in it. */
+  function checkHidden<T>(res: { data: any; headers?: Record<string, unknown> }, o: WPRequestOptions): T {
+    const method = o.method ?? "GET";
+    if (method === "GET" && Array.isArray(res.data) && res.data.length === 0 && res.headers) {
+      const total = Number(res.headers["x-wp-total"]);
+      const pages = Number(res.headers["x-wp-totalpages"]);
+      const page = Number(o.params?.page ?? 1);
+      if (Number.isFinite(total) && total > 0 && (!Number.isFinite(pages) || page <= pages)) {
+        throw new WPApiError(
+          `WordPress reported ${total} item(s) but returned none: the current login may not read them in this context.`,
+          200,
+          undefined,
+          o.endpoint.split("/")[0].split("?")[0],
+          true
+        );
+      }
+    }
+    return res.data as T;
+  }
   return async function makeWPRequest<T>(o: WPRequestOptions): Promise<T> {
     const fullUrl = `${config.siteUrl}/wp-json/wp/v2/${o.endpoint}`;
     // Enforce HTTPS + SSRF/allowlist policy before any network activity.
@@ -62,18 +103,19 @@ export function createWPRequester(deps: RequesterDeps) {
     try {
       const header = await auth.getAuthHeader();
       try {
-        return (await send(fullUrl, header, o)).data as T;
+        return checkHidden(await send(fullUrl, header, o), o);
       } catch (error) {
+        if (error instanceof WPApiError) throw error;
         if (axios.isAxiosError(error) && error.response?.status === 401) {
           const retryHeader = await auth.onUnauthorized(header);
           if (retryHeader) {
-            return (await send(fullUrl, retryHeader, o)).data as T;
+            return checkHidden(await send(fullUrl, retryHeader, o), o);
           }
         }
         throw error;
       }
     } catch (error) {
-      if (error instanceof LoginRequiredError) throw error;
+      if (error instanceof LoginRequiredError || error instanceof WPApiError) throw error;
       // Sanitized error reporting: HTTP status + a short upstream message only.
       // Never the URL, query params, headers, tokens, or the axios error object.
       if (axios.isAxiosError(error)) {
@@ -84,10 +126,15 @@ export function createWPRequester(deps: RequesterDeps) {
             ? rawMessage.trim().slice(0, MAX_UPSTREAM_MESSAGE_LENGTH)
             : undefined;
         if (status !== undefined) {
-          throw new Error(
+          const rawCode = error.response?.data?.code;
+          const code = typeof rawCode === "string" && /^[A-Za-z0-9_.-]{1,64}$/.test(rawCode) ? rawCode : undefined;
+          throw new WPApiError(
             upstreamMessage
               ? `WordPress API error (status ${status}): ${upstreamMessage}`
-              : `WordPress API error (status ${status})`
+              : `WordPress API error (status ${status})`,
+            status,
+            code,
+            o.endpoint.split("/")[0].split("?")[0]
           );
         }
         throw new Error("WordPress API request failed: no response received from the WordPress site.");

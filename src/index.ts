@@ -8,6 +8,7 @@ import { AppPasswordProvider, AutoLoginProvider, OAuthProvider, type AuthProvide
 import { KeychainTokenStore } from "./token-store.js";
 import { runLogin, runLogout, systemOpenBrowser } from "./login.js";
 import { AutoLoginManager, guiOpenBrowser, runLoginTool } from "./auto-login.js";
+import { toolError } from "./tool-errors.js";
 import { initLogger, logLine } from "./logger.js";
 import { clearLoggedOut, markLoggedOut } from "./login-state.js";
 import { randomUUID } from "node:crypto";
@@ -281,14 +282,7 @@ server.tool(
         ],
       };
     } catch (error) {
-      return {
-        content: [
-          {
-            type: "text",
-            text: `Error retrieving users: ${error instanceof Error ? error.message : String(error)}`,
-          },
-        ],
-      };
+      return toolError("Error retrieving users", error);
     }
   }
 );
@@ -317,14 +311,7 @@ server.tool(
         ],
       };
     } catch (error) {
-      return {
-        content: [
-          {
-            type: "text",
-            text: `Error retrieving user: ${error instanceof Error ? error.message : String(error)}`,
-          },
-        ],
-      };
+      return toolError("Error retrieving user", error);
     }
   }
 );
@@ -393,14 +380,7 @@ server.tool(
         ],
       };
     } catch (error) {
-      return {
-        content: [
-          {
-            type: "text",
-            text: `Error creating user: ${error instanceof Error ? error.message : String(error)}`,
-          },
-        ],
-      };
+      return toolError("Error creating user", error);
     }
   }
 );
@@ -481,14 +461,7 @@ server.tool(
         ],
       };
     } catch (error) {
-      return {
-        content: [
-          {
-            type: "text",
-            text: `Error updating user: ${error instanceof Error ? error.message : String(error)}`,
-          },
-        ],
-      };
+      return toolError("Error updating user", error);
     }
   }
 );
@@ -531,14 +504,7 @@ server.tool(
         ],
       };
     } catch (error) {
-      return {
-        content: [
-          {
-            type: "text",
-            text: `Error deleting user: ${error instanceof Error ? error.message : String(error)}`,
-          },
-        ],
-      };
+      return toolError("Error deleting user", error);
     }
   }
 );
@@ -659,14 +625,7 @@ server.tool(
         ],
       };
     } catch (error) {
-      return {
-        content: [
-          {
-            type: "text",
-            text: `Error retrieving posts: ${error instanceof Error ? error.message : String(error)}`,
-          },
-        ],
-      };
+      return toolError("Error retrieving posts", error);
     }
   }
 );
@@ -699,14 +658,7 @@ server.tool(
         ],
       };
     } catch (error) {
-      return {
-        content: [
-          {
-            type: "text",
-            text: `Error retrieving post: ${error instanceof Error ? error.message : String(error)}`,
-          },
-        ],
-      };
+      return toolError("Error retrieving post", error);
     }
   }
 );
@@ -793,14 +745,7 @@ server.tool(
         ],
       };
     } catch (error) {
-      return {
-        content: [
-          {
-            type: "text",
-            text: `Error creating post: ${error instanceof Error ? error.message : String(error)}`,
-          },
-        ],
-      };
+      return toolError("Error creating post", error);
     }
   }
 );
@@ -899,14 +844,7 @@ server.tool(
         ],
       };
     } catch (error) {
-      return {
-        content: [
-          {
-            type: "text",
-            text: `Error updating post: ${error instanceof Error ? error.message : String(error)}`,
-          },
-        ],
-      };
+      return toolError("Error updating post", error);
     }
   }
 );
@@ -946,14 +884,7 @@ server.tool(
         ],
       };
     } catch (error) {
-      return {
-        content: [
-          {
-            type: "text",
-            text: `Error deleting post: ${error instanceof Error ? error.message : String(error)}`,
-          },
-        ],
-      };
+      return toolError("Error deleting post", error);
     }
   }
 );
@@ -1001,14 +932,7 @@ server.tool(
         ],
       };
     } catch (error) {
-      return {
-        content: [
-          {
-            type: "text",
-            text: `Error retrieving comments: ${error instanceof Error ? error.message : String(error)}`,
-          },
-        ],
-      };
+      return toolError("Error retrieving comments", error);
     }
   }
 );
@@ -1047,14 +971,7 @@ server.tool(
         ],
       };
     } catch (error) {
-      return {
-        content: [
-          {
-            type: "text",
-            text: `Error creating comment: ${error instanceof Error ? error.message : String(error)}`,
-          },
-        ],
-      };
+      return toolError("Error creating comment", error);
     }
   }
 );
@@ -1093,14 +1010,7 @@ Posts: ${highlights.posts || 0}
         ],
       };
     } catch (error) {
-      return {
-        content: [
-          {
-            type: "text",
-            text: `Error retrieving stats highlights: ${error instanceof Error ? error.message : String(error)}`,
-          },
-        ],
-      };
+      return toolError("Error retrieving stats highlights", error);
     }
   }
 );
@@ -1147,14 +1057,7 @@ ${summary.comments?.fields?.map(f => `${f.period}: ${f.value}`).join('\n') || "N
         ],
       };
     } catch (error) {
-      return {
-        content: [
-          {
-            type: "text",
-            text: `Error retrieving stats summary: ${error instanceof Error ? error.message : String(error)}`,
-          },
-        ],
-      };
+      return toolError("Error retrieving stats summary", error);
     }
   }
 );
@@ -1195,14 +1098,7 @@ URL: ${post.url || "No URL"}
         ],
       };
     } catch (error) {
-      return {
-        content: [
-          {
-            type: "text",
-            text: `Error retrieving top posts: ${error instanceof Error ? error.message : String(error)}`,
-          },
-        ],
-      };
+      return toolError("Error retrieving top posts", error);
     }
   }
 );
@@ -1242,14 +1138,7 @@ ${ref.is_spam ? "⚠️ Marked as spam" : ""}
         ],
       };
     } catch (error) {
-      return {
-        content: [
-          {
-            type: "text",
-            text: `Error retrieving referrers: ${error instanceof Error ? error.message : String(error)}`,
-          },
-        ],
-      };
+      return toolError("Error retrieving referrers", error);
     }
   }
 );
@@ -1288,14 +1177,7 @@ Percentage: ${country.views_percent ? Math.round(country.views_percent * 100) / 
         ],
       };
     } catch (error) {
-      return {
-        content: [
-          {
-            type: "text",
-            text: `Error retrieving country views: ${error instanceof Error ? error.message : String(error)}`,
-          },
-        ],
-      };
+      return toolError("Error retrieving country views", error);
     }
   }
 );
@@ -1343,14 +1225,7 @@ ${postStats.data.map((item: WPPostStatsData) => `${item.period || "Unknown"}: ${
         ],
       };
     } catch (error) {
-      return {
-        content: [
-          {
-            type: "text",
-            text: `Error retrieving post stats: ${error instanceof Error ? error.message : String(error)}`,
-          },
-        ],
-      };
+      return toolError("Error retrieving post stats", error);
     }
   }
 );
@@ -1412,14 +1287,7 @@ server.tool(
         ],
       };
     } catch (error) {
-      return {
-        content: [
-          {
-            type: "text",
-            text: `Error retrieving site stats: ${error instanceof Error ? error.message : String(error)}`,
-          },
-        ],
-      };
+      return toolError("Error retrieving site stats", error);
     }
   }
 );
@@ -1449,14 +1317,7 @@ server.tool(
         ],
       };
     } catch (error) {
-      return {
-        content: [
-          {
-            type: "text",
-            text: `Error reporting referrer as spam: ${error instanceof Error ? error.message : String(error)}`,
-          },
-        ],
-      };
+      return toolError("Error reporting referrer as spam", error);
     }
   }
 );
@@ -1486,14 +1347,7 @@ server.tool(
         ],
       };
     } catch (error) {
-      return {
-        content: [
-          {
-            type: "text",
-            text: `Error removing referrer from spam list: ${error instanceof Error ? error.message : String(error)}`,
-          },
-        ],
-      };
+      return toolError("Error removing referrer from spam list", error);
     }
   }
 );
@@ -1533,14 +1387,7 @@ URL: ${click.url || "No URL"}
         ],
       };
     } catch (error) {
-      return {
-        content: [
-          {
-            type: "text",
-            text: `Error retrieving clicks data: ${error instanceof Error ? error.message : String(error)}`,
-          },
-        ],
-      };
+      return toolError("Error retrieving clicks data", error);
     }
   }
 );
@@ -1578,14 +1425,7 @@ Views: ${term.views || 0}
         ],
       };
     } catch (error) {
-      return {
-        content: [
-          {
-            type: "text",
-            text: `Error retrieving search terms: ${error instanceof Error ? error.message : String(error)}`,
-          },
-        ],
-      };
+      return toolError("Error retrieving search terms", error);
     }
   }
 );
@@ -1653,14 +1493,7 @@ server.tool(
         ],
       };
     } catch (error) {
-      return {
-        content: [
-          {
-            type: "text",
-            text: `Error retrieving streak stats: ${error instanceof Error ? error.message : String(error)}`,
-          },
-        ],
-      };
+      return toolError("Error retrieving streak stats", error);
     }
   }
 );
@@ -1745,14 +1578,7 @@ server.tool(
         ],
       };
     } catch (error) {
-      return {
-        content: [
-          {
-            type: "text",
-            text: `Error retrieving categories: ${error instanceof Error ? error.message : String(error)}`,
-          },
-        ],
-      };
+      return toolError("Error retrieving categories", error);
     }
   }
 );
@@ -1781,14 +1607,7 @@ server.tool(
         ],
       };
     } catch (error) {
-      return {
-        content: [
-          {
-            type: "text",
-            text: `Error retrieving category: ${error instanceof Error ? error.message : String(error)}`,
-          },
-        ],
-      };
+      return toolError("Error retrieving category", error);
     }
   }
 );
@@ -1834,14 +1653,7 @@ server.tool(
         ],
       };
     } catch (error) {
-      return {
-        content: [
-          {
-            type: "text",
-            text: `Error creating category: ${error instanceof Error ? error.message : String(error)}`,
-          },
-        ],
-      };
+      return toolError("Error creating category", error);
     }
   }
 );
@@ -1901,14 +1713,7 @@ server.tool(
         ],
       };
     } catch (error) {
-      return {
-        content: [
-          {
-            type: "text",
-            text: `Error updating category: ${error instanceof Error ? error.message : String(error)}`,
-          },
-        ],
-      };
+      return toolError("Error updating category", error);
     }
   }
 );
@@ -1948,14 +1753,7 @@ server.tool(
         ],
       };
     } catch (error) {
-      return {
-        content: [
-          {
-            type: "text",
-            text: `Error deleting category: ${error instanceof Error ? error.message : String(error)}`,
-          },
-        ],
-      };
+      return toolError("Error deleting category", error);
     }
   }
 );

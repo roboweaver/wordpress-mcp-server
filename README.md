@@ -161,6 +161,8 @@ Add the server to your MCP settings. No credential goes in `env`; log in once wi
 
 ## Available tools
 
+A failed WordPress call is returned as a tool error (`isError: true`) with a short message. A 403, or a list that WordPress empties for your token (for example `get-users` with `context=edit` without the opt-in `users` scope, where WordPress answers 200 with `[]` and `X-WP-Total` above 0), is reported as a permission error rather than "No ... found". A genuinely empty list still says "No ... found".
+
 Tools take only domain parameters (such as `postId`, `perPage`, `userId`). Site URL and credentials come from configuration, not from tool arguments.
 
 ### Login
