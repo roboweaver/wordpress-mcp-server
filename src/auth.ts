@@ -153,8 +153,11 @@ export class OAuthProvider implements AuthProvider {
   }
 
   private cache: { stored: StoredTokens; at: number } | null = null;
+  /** Bumped on invalidation so a load that was in flight at the time does not repopulate the cache with stale tokens. */
+  private cacheGeneration = 0;
   /** Drops the cached tokens so the next read goes to the store (after a save, clear, 401 or an in-process login). */
   invalidateTokenCache(): void {
+    this.cacheGeneration++;
     this.cache = null;
   }
   /** `fresh` skips the cache (used inside the refresh lock, where the store is the source of truth). */
@@ -164,8 +167,9 @@ export class OAuthProvider implements AuthProvider {
     if (!fresh && c && this.now() - c.at >= 0 && this.now() - c.at < TOKEN_CACHE_TTL_MS) {
       stored = c.stored;
     } else {
+      const generation = this.cacheGeneration;
       stored = await this.store.load();
-      this.cache = stored ? { stored, at: this.now() } : null;
+      if (generation === this.cacheGeneration) this.cache = stored ? { stored, at: this.now() } : null;
     }
     const u = this.unsaved;
     if (!u) return stored;

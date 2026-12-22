@@ -445,6 +445,25 @@ describe("token cache", () => {
     expect(await p.getAuthHeader()).toBe("Bearer AT3");
     expect(loads()).toBe(3);
   });
+  it("a load in flight during invalidation does not repopulate the cache", async () => {
+    const p = provider();
+    let release!: () => void;
+    const gate = new Promise<void>((r) => { release = r; });
+    const orig = store.load.bind(store);
+    let first = true;
+    store.load = async () => {
+      const v = await orig();
+      if (first) { first = false; await gate; }
+      return v;
+    };
+    const slow = p.getAuthHeader(); // loads AT, then waits
+    await Promise.resolve();
+    store.tokens = { accessToken: "AT2", refreshToken: "RT", expiresAt: now + 3_600_000 };
+    p.invalidateTokenCache();
+    release();
+    expect(await slow).toBe("Bearer AT"); // the in-flight caller still gets what it loaded
+    expect(await p.getAuthHeader()).toBe("Bearer AT2"); // but the stale value was not cached
+  });
   it("a refresh reads the store uncached inside the lock and the next request sees the saved tokens", async () => {
     const p = provider();
     store.tokens = { accessToken: "AT", refreshToken: "RT", expiresAt: now + 30_000 }; // inside the skew: needs refresh
