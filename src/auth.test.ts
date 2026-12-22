@@ -107,6 +107,14 @@ describe("OAuthProvider", () => {
     await p.onUnauthorized("Bearer AT").catch(() => undefined);
     expect(await p.isLoginRequired()).toBe(false);
   });
+  it("uses WP_OAUTH_TOKEN_URL directly and skips discovery on refresh", async () => {
+    let discovered = 0;
+    const p = new OAuthProvider({ config: { ...config, oauthTokenUrl: "https://example.com/custom-token" }, store, refresh: (d, r) => { calls.push(r); deps.push({ tokenUrl: d.tokenUrl }); return refreshImpl(d, r); }, discover: async () => { discovered++; throw new Error("must not run"); }, now: () => now, lockDir: dir, sleep: async () => {} });
+    store.tokens = { accessToken: "AT", refreshToken: "RT", expiresAt: now - 1 };
+    await p.getAuthHeader();
+    expect(discovered).toBe(0);
+    expect(deps[0]?.tokenUrl).toBe("https://example.com/custom-token");
+  });
   it("a failed discovery is a retryable error, not a latched login-required", async () => {
     let fail = true;
     const p = new OAuthProvider({ config, store, refresh: async (_d, r) => { calls.push(r); return { accessToken: "N", expiresAt: now + 3_600_000 }; }, discover: async () => { if (fail) throw new Error("nope"); return { authorize: "https://example.com/a", token: "https://example.com/t" }; }, now: () => now, lockDir: dir, sleep: async () => {} });

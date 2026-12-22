@@ -204,12 +204,17 @@ export class OAuthProvider implements AuthProvider {
     if (!current.refreshToken || current.refreshToken === this.failedRefreshToken) {
       throw new LoginRequiredError();
     }
-    // Discovery is cached and can take several requests, so do it before holding the lock.
+    // An explicit token URL needs no discovery. Otherwise discovery is cached and can take several requests, so do
+    // it before holding the lock.
     let tokenUrl: string;
-    try {
-      tokenUrl = (await this.discover(this.config)).token;
-    } catch {
-      throw new Error(RETRYABLE_REFRESH_MESSAGE);
+    if (this.config.oauthTokenUrl) {
+      tokenUrl = this.config.oauthTokenUrl;
+    } else {
+      try {
+        tokenUrl = (await this.discover(this.config)).token;
+      } catch {
+        throw new Error(RETRYABLE_REFRESH_MESSAGE);
+      }
     }
     const release = await this.acquireLock();
     try {
