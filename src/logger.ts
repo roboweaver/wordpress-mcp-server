@@ -21,6 +21,11 @@ export const MAX_LOG_BYTES = 5 * 1024 * 1024;
 const FILE_RETRY_MS = 5_000;
 const MAX_FILE_RETRY_MS = 300_000;
 const MAX_LINE_CHARS = 1000;
+/** Strings of this many unbroken token characters are redacted as generic secrets. */
+const GENERIC_SECRET_MIN_CHARS = 24;
+/** The file is re-stat'ed at least this often (other processes share it), and on every write within 10% of the cap. */
+const RESTAT_EVERY_WRITES = 50;
+const NEAR_CAP_FRACTION = 0.9;
 const DISABLE_VALUES = new Set(["off", "false", "none", "0"]);
 
 export function defaultLogPath(): string {
@@ -35,13 +40,21 @@ export function resolveLogPath(env: NodeJS.ProcessEnv = process.env): string | n
   return raw;
 }
 
+function looksSecret(v: string): boolean {
+  return (/\d/.test(v) && /[A-Za-z]/.test(v)) || v.length >= 16;
+}
 /** Removes anything that could carry a secret or a response body, and anything that would break one-line-per-write. */
 export function sanitizeLogLine(input: string): string {
   let s = input
     .replace(/\b[a-z][a-z0-9+.-]*:\/\/[^\s"'<>)]*/gi, "[url]")
     .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]+/gi, "Bearer [redacted]")
     .replace(/\b(access_token|refresh_token|token|code|code_verifier|client_secret|password|secret|state|authorization)(["']?\s*[=:]\s*)("[^"]*"|'[^']*'|[^\s,;&]+)/gi, "$1$2[redacted]")
-    .replace(/\b[A-Za-z0-9_-]{32,}\b/g, "[redacted]")
+    // Whitespace-separated form ("token abc123"): only a value that looks like a secret (letters and digits mixed, or
+    // long) is replaced, so "token refresh" and "code 44" stay readable.
+    .replace(/\b(access_token|refresh_token|token|code|code_verifier|client_secret|password|secret|authorization)(\s+)([A-Za-z0-9._~+/=-]{6,})/gi, (m, k: string, sp: string, v: string) =>
+      looksSecret(v) ? `${k}${sp}[redacted]` : m
+    )
+    .replace(new RegExp(`\\b[A-Za-z0-9_-]{${GENERIC_SECRET_MIN_CHARS},}\\b`, "g"), "[redacted]")
     // eslint-disable-next-line no-control-regex
     .replace(/[\u0000-\u001f\u007f]+/g, " ")
     .trim();
@@ -90,25 +103,30 @@ export function fatalStackLine(error: unknown, maxFrames = 6): string {
   return `Fatal error stack: ${stack.split("\n").slice(0, maxFrames + 1).map((l) => l.trim()).join(" | ")}`;
 }
 
-function rotateIfNeeded(path: string, maxBytes: number): void {
+/** Rotates when the file is at the cap. Returns the file size afterwards (0 after a rotation or when there is no file). */
+function rotateIfNeeded(path: string, maxBytes: number): { size: number; rotated: boolean } {
+  let size: number;
   try {
-    if (statSync(path).size < maxBytes) return;
+    size = statSync(path).size;
   } catch {
-    return; // no file yet
+    return { size: 0, rotated: false }; // no file yet
   }
+  if (size < maxBytes) return { size, rotated: false };
   try {
     // Another process may have rotated since the check above; re-check right before the rename so a fresh file is kept.
-    if (statSync(path).size < maxBytes) return;
+    size = statSync(path).size;
+    if (size < maxBytes) return { size, rotated: false };
   } catch {
-    return;
+    return { size: 0, rotated: false };
   }
   try {
     renameSync(path, `${path}.1`);
+    return { size: 0, rotated: true };
   } catch {
     // Another process rotated first, or the rename is not allowed: keep appending.
+    return { size, rotated: false };
   }
 }
-
 export function createLogger(opts: LoggerOptions): Logger {
   const pid = opts.pid ?? process.pid;
   const now = opts.now ?? (() => new Date());
@@ -118,6 +136,10 @@ export function createLogger(opts: LoggerOptions): Logger {
   /** After a write error the file is skipped until this time (ms); stderr is unaffected. */
   let retryAt = 0;
   let backoffMs = FILE_RETRY_MS;
+  /** Bytes in the file as last seen by stat plus our own appends; null until the first stat. */
+  let knownSize: number | null = null;
+  let writesSinceStat = 0;
+  let chmodDone = false;
   const log = (...args: unknown[]): void => {
     let line: string;
     try {
@@ -137,19 +159,33 @@ export function createLogger(opts: LoggerOptions): Logger {
         ensureDir(dirname(path));
         dirReady = true;
       }
-      rotateIfNeeded(path, maxBytes);
       const text = `${now().toISOString()} pid=${pid} site=${opts.origin.replace(/[^\x21-\x7e]/g, "")} ${line}\n`;
+      const bytes = Buffer.byteLength(text);
+      // Stat only when the size is unknown, every RESTAT_EVERY_WRITES writes, or near the cap.
+      if (knownSize === null || writesSinceStat >= RESTAT_EVERY_WRITES || knownSize + bytes >= maxBytes * NEAR_CAP_FRACTION) {
+        const r = rotateIfNeeded(path, maxBytes);
+        knownSize = r.size;
+        writesSinceStat = 0;
+        if (r.rotated) chmodDone = false;
+      }
       appendFileSync(path, text, { mode: 0o600, flag: "a" });
-      // Tighten a pre-existing file; a failure here must not disable logging.
-      try {
-        chmodSync(path, 0o600);
-      } catch {
-        // ignore
+      knownSize += bytes;
+      writesSinceStat++;
+      // Tighten a pre-existing file once (and again after a rotation); a failure here must not disable logging.
+      if (!chmodDone) {
+        chmodDone = true;
+        try {
+          chmodSync(path, 0o600);
+        } catch {
+          // ignore
+        }
       }
       backoffMs = FILE_RETRY_MS;
     } catch (e) {
       // Transient error (full disk, directory removed): skip the file for a while, then try again. stderr has the line.
       if ((e as NodeJS.ErrnoException)?.code === "ENOENT") dirReady = false;
+      knownSize = null;
+      chmodDone = false;
       retryAt = Date.now() + backoffMs;
       backoffMs = Math.min(backoffMs * 2, MAX_FILE_RETRY_MS);
     }

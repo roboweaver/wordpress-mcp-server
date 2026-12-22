@@ -56,6 +56,22 @@ describe("createLogger", () => {
     expect(text).toContain("[url]");
   });
 
+  it("redacts whitespace-separated secrets and 24+ character strings but keeps ordinary text readable", () => {
+    const out = sanitizeLogLine("token abc123def secret Zk9x2Lm4 password hunter2x code Ab12Cd34 id " + "b".repeat(24));
+    for (const bad of ["abc123def", "Zk9x2Lm4", "hunter2x", "Ab12Cd34", "b".repeat(24)]) expect(out).not.toContain(bad);
+    const ok = "Token refresh failed with exit code 44 for item 12345 (secret store unavailable)";
+    expect(sanitizeLogLine(ok)).toBe(ok);
+  });
+
+  it("stats and chmods rarely: not on every write", () => {
+    const path = join(dir, "server.log");
+    const log = createLogger({ filePath: path, origin: "o", stderr: () => undefined });
+    log("first");
+    chmodSync(path, 0o644);
+    for (let i = 0; i < 20; i++) log(`line ${i}`);
+    expect(mode(path)).toBe(0o644); // chmod only after the first write
+  });
+
   it("truncates very long lines", () => {
     expect(sanitizeLogLine("word ".repeat(1000)).length).toBeLessThan(1010);
   });
