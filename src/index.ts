@@ -2016,14 +2016,16 @@ async function main() {
       loginRequired: () => oauth.isLoginRequired(),
       // Form elicitation, only when the tool would override a logout or WP_OAUTH_AUTO_LOGIN=false. Clients that do
       // not declare it proceed: the approval page in the browser is still a human step.
-      confirmOverride: async () => {
+      confirmOverride: async (kind) => {
         const e = server.server.getClientCapabilities()?.elicitation;
         if (!e || (e.form === undefined && e.url !== undefined)) return true;
         try {
           const r = await server.server.elicitInput(
             {
               mode: "form",
-              message: "A tool asked to open the WordPress login page, although you logged out or turned automatic login off. Open it?",
+              message: kind === "force"
+                ? "A tool asked to open the WordPress login page again although you are already logged in. Open it?"
+                : "A tool asked to open the WordPress login page, although you logged out or turned automatic login off. Open it?",
               requestedSchema: { type: "object", properties: {} },
             },
             { timeout: 60000 }
@@ -2058,6 +2060,13 @@ async function main() {
     auth = new AutoLoginProvider(oauth, manager);
   }
   wpRequester = createWPRequester({ config, auth });
+  // One-time stderr line (visible in the client's MCP log) stating which elicitation modes the client declared.
+  server.server.oninitialized = () => {
+    const e = server.server.getClientCapabilities()?.elicitation;
+    console.error(
+      `MCP client elicitation capability: ${e ? `declared (form=${e.form !== undefined || e.url === undefined}, url=${e.url !== undefined})` : "not declared"}`
+    );
+  };
   const transport = new StdioServerTransport();
   await server.connect(transport);
   console.error("WordPress MCP Server running on stdio");

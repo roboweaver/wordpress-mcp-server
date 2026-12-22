@@ -517,3 +517,77 @@ describe("runLoginTool (finding 3)", () => {
     expect(await runLoginTool({ loginNow: async () => ({ status: "opened", message: "hi" }) }, true, () => {})).toBe("hi");
   });
 });
+describe("login tool: review findings (single flight, return cap, force confirmation)", () => {
+  it("concurrent loginNow calls launch once", async () => {
+    const s = await setup();
+    const m = s.make();
+    const [a, b] = await Promise.all([m.loginNow(), m.loginNow()]);
+    expect(s.opened).toHaveLength(1);
+    expect([a.status, b.status]).toContain("opened");
+  });
+  it("loginNow and requestLogin racing launch once, even while a confirmation is outstanding", async () => {
+    const s = await setup();
+    await markLoggedOut(s.config.siteUrl, dir);
+    let release!: (v: boolean) => void;
+    const m = s.make({ confirmOverride: () => new Promise<boolean>((r) => { release = r; }) });
+    const tool = m.loginNow();
+    await vi.waitFor(() => expect(release).toBeTypeOf("function"));
+    const other = await m.requestLogin("tool");
+    expect(other.status).toBe("confirming");
+    release(true);
+    expect((await tool).status).toBe("opened");
+    expect(s.opened).toHaveLength(1);
+  });
+  it("returns within launchWait while confirmation is outstanding, then launches after acceptance", async () => {
+    const s = await setup();
+    await markLoggedOut(s.config.siteUrl, dir);
+    let release!: (v: boolean) => void;
+    const m = s.make({ launchWaitMs: 100, confirmOverride: () => new Promise<boolean>((r) => { release = r; }) });
+    const t0 = Date.now();
+    const r = await m.loginNow();
+    expect(Date.now() - t0).toBeLessThan(1000);
+    expect(r.status).toBe("confirming");
+    expect(r.message).toMatch(/waiting for the user to confirm/);
+    expect(s.opened).toHaveLength(0);
+    release(true);
+    await vi.waitFor(() => expect(s.opened).toHaveLength(1));
+  });
+  it("a background decline opens nothing and frees the guard", async () => {
+    const s = await setup();
+    await markLoggedOut(s.config.siteUrl, dir);
+    let release!: (v: boolean) => void;
+    const m = s.make({ launchWaitMs: 50, confirmOverride: () => new Promise<boolean>((r) => { release = r; }) });
+    expect((await m.loginNow()).status).toBe("confirming");
+    release(false);
+    await sleep(20);
+    expect(s.opened).toHaveLength(0);
+    expect((await m.loginNow()).status).toBe("confirming");
+  });
+  it("force on a logged-in session asks for confirmation; declined opens nothing", async () => {
+    const s = await setup();
+    s.store.tokens = { accessToken: "AT", expiresAt: NOW + 3_600_000 };
+    const confirmOverride = vi.fn(async () => false);
+    const r = await s.make({ confirmOverride }).loginNow({ force: true });
+    expect(r.status).toBe("declined");
+    expect(confirmOverride).toHaveBeenCalledWith("force");
+    expect(s.opened).toHaveLength(0);
+  });
+  it("force accepted opens once, and a second force within the minimum interval is not even asked", async () => {
+    const s = await setup();
+    s.store.tokens = { accessToken: "AT", expiresAt: NOW + 3_600_000 };
+    const confirmOverride = vi.fn(async () => true);
+    const m = s.make({ confirmOverride });
+    expect((await m.loginNow({ force: true })).status).toBe("opened");
+    m.cancel();
+    await sleep(30);
+    expect((await m.loginNow({ force: true })).status).toBe("cooldown");
+    expect(confirmOverride).toHaveBeenCalledTimes(1);
+    expect(s.opened).toHaveLength(1);
+  });
+  it("force with no usable login needs no confirmation", async () => {
+    const s = await setup();
+    const confirmOverride = vi.fn(async () => false);
+    expect((await s.make({ confirmOverride }).loginNow({ force: true })).status).toBe("opened");
+    expect(confirmOverride).not.toHaveBeenCalled();
+  });
+});

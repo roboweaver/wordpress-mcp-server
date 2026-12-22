@@ -67,13 +67,14 @@ export type AutoLoginStatus =
   | "unsupported"
   | "logged-in"
   | "declined"
-  | "logged-out";
+  | "logged-out"
+  | "confirming";
 export interface AutoLoginResult {
   status: AutoLoginStatus;
   /** Text for the tool reply on the statuses that mean "a login is pending". Never contains a URL. */
   message?: string;
 }
-export const PENDING_STATUSES: readonly AutoLoginStatus[] = ["opened", "starting", "pending-elsewhere", "cooldown", "no-browser", "valid"];
+export const PENDING_STATUSES: readonly AutoLoginStatus[] = ["opened", "starting", "pending-elsewhere", "cooldown", "no-browser", "valid", "confirming"];
 /** Statuses where no login was started and the message explains why. */
 export const BLOCKED_STATUSES: readonly AutoLoginStatus[] = ["disabled", "unsupported", "logged-out", "declined", "failed"];
 function loginCommand(): string {
@@ -91,6 +92,8 @@ function messageFor(status: AutoLoginStatus): string | undefined {
       return `A WordPress login was started a moment ago. Approve it and retry this request, or run: ${loginCommand()}`;
     case "no-browser":
       return `A WordPress login is waiting, but no browser could be opened from this session. Run in a terminal: ${loginCommand()}`;
+    case "confirming":
+      return "A WordPress login request is waiting for the user to confirm it, so no login page has been opened yet. Do not call login again; if the user accepts, a login page opens. Approve it, then retry this request.";
     case "valid":
       return "You are logged in to WordPress now. Retry this request.";
     case "logged-out":
@@ -137,10 +140,10 @@ export interface AutoLoginDeps {
    */
   loginRequired?: () => Promise<boolean>;
   /**
-   * Asked before the login tool overrides a logout or WP_OAUTH_AUTO_LOGIN=false. Resolves true to proceed (also when
+   * Asked before the login tool overrides a logout or WP_OAUTH_AUTO_LOGIN=false, or logs in again with `force`. Resolves true to proceed (also when
    * the client cannot ask), false when the user declined. Must bound its own duration.
    */
-  confirmOverride?: () => Promise<boolean>;
+  confirmOverride?: (kind: "override" | "force") => Promise<boolean>;
 }
 class Skip extends LoginSkipped {
   constructor(readonly reason: "cooldown" | "valid") {
@@ -156,6 +159,8 @@ export class AutoLoginManager {
   private lastAttemptAt: number | null = null;
   private pending: { status: AutoLoginStatus } | null = null;
   private abort: AbortController | null = null;
+  /** In-process single-flight guard: set synchronously before the first await of a login attempt. */
+  private busy = false;
   constructor(private readonly deps: AutoLoginDeps) {
     this.stateDir = deps.stateDir ?? defaultStateDir();
     this.cooldownMs = deps.cooldownMs ?? COOLDOWN_MS;
@@ -202,19 +207,25 @@ export class AutoLoginManager {
   }
   /** Starts a login in the background and waits only for the launch decision (capped at launchWaitMs). */
   async requestLogin(reason: "startup" | "tool"): Promise<AutoLoginResult> {
-    const blocked = await this.gate();
-    if (blocked) return blocked;
-    if (this.pending) return this.result(this.pending.status);
-    const now = this.now();
-    if (this.lastAttemptAt !== null && now - this.lastAttemptAt < this.cooldownMs) return this.result("cooldown");
-    this.lastAttemptAt = now;
-    const trigger = await this.loadTokens();
-    return this.launch(reason, trigger?.accessToken, this.cooldownMs);
+    if (this.busy || this.pending) return this.result(this.pending?.status ?? "confirming");
+    this.busy = true;
+    try {
+      const blocked = await this.gate();
+      if (blocked) return blocked;
+      const now = this.now();
+      if (this.lastAttemptAt !== null && now - this.lastAttemptAt < this.cooldownMs) return this.result("cooldown");
+      this.lastAttemptAt = now;
+      const trigger = await this.loadTokens();
+      return await this.launch(reason, trigger?.accessToken, this.cooldownMs);
+    } finally {
+      this.busy = false;
+    }
   }
   /**
    * Explicit user request (the login tool). Ignores the logged-out marker, the cooldown and WP_OAUTH_AUTO_LOGIN
    * (calling it is consent), but keeps the single-flight port guard and a short minimum interval between launches.
-   * Returns within launchWaitMs and never waits for the user.
+   * Returns within launchWaitMs and never waits for the user: when a confirmation is still outstanding at that point
+   * it replies "confirming" and the confirmation and launch continue in the background.
    */
   async loginNow(opts: { force?: boolean } = {}): Promise<AutoLoginResult> {
     const { config } = this.deps;
@@ -222,13 +233,26 @@ export class AutoLoginManager {
       return { status: "disabled", message: "Login applies to WP_AUTH_METHOD=oauth only; this server uses an application password." };
     }
     if (!this.isDarwin()) return this.result("unsupported");
-    if (this.pending) return this.result(this.pending.status);
+    if (this.busy || this.pending) return this.result(this.pending?.status ?? "confirming");
+    this.busy = true;
+    const run = this.loginNowGuarded(opts).finally(() => { this.busy = false; });
+    let timer: NodeJS.Timeout | undefined;
+    const capped = new Promise<AutoLoginResult>((r) => { timer = setTimeout(() => r(this.result("confirming")), this.launchWaitMs); });
+    // If the cap wins, a later failure of the background run is logged instead of becoming an unhandled rejection.
+    run.catch((e: unknown) => this.log(`Login did not start: ${e instanceof Error ? e.message : "unknown error"}`));
+    try {
+      return await Promise.race([run, capped]);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  private async loginNowGuarded(opts: { force?: boolean }): Promise<AutoLoginResult> {
+    const { config } = this.deps;
     const tokens = await this.loadTokens();
-    if (
-      !opts.force &&
+    const loggedIn =
       assessTokens(tokens, this.now(), { hasEndpointOverrides: this.hasEndpointOverrides }) !== "dead" &&
-      !(await this.serverRejectedTokens())
-    ) {
+      !(await this.serverRejectedTokens());
+    if (loggedIn && !opts.force) {
       return {
         status: "logged-in",
         message: "Already logged in to WordPress, so no login page was opened. Set force to true only if the user wants to log in again.",
@@ -236,10 +260,14 @@ export class AutoLoginManager {
     }
     // The tool may override the user's logout or the auto-login opt-out; ask first when the client can be asked.
     const overrides = !config.oauthAutoLogin || (await isLoggedOut(config.siteUrl, this.stateDir));
-    if (overrides && this.deps.confirmOverride) {
+    // `force` is model-supplied, so it needs the same confirmation; the minimum interval is checked first so a
+    // prompt-injected caller cannot also spam confirmation prompts.
+    if ((overrides || (opts.force && loggedIn)) && this.deps.confirmOverride) {
+      const early = this.now();
+      if (this.lastAttemptAt !== null && early - this.lastAttemptAt < MIN_EXPLICIT_INTERVAL_MS) return this.result("cooldown");
       let ok = false;
       try {
-        ok = await this.deps.confirmOverride();
+        ok = await this.deps.confirmOverride(overrides ? "override" : "force");
       } catch {
         ok = false;
       }
