@@ -1,9 +1,10 @@
 import { randomBytes } from "node:crypto";
 import { promises as fs } from "node:fs";
 import { homedir } from "node:os";
-import { join, resolve } from "node:path";
+import { join } from "node:path";
 import type { WPConfig } from "./config.js";
 import { logLine } from "./logger.js";
+import { loginCommandFor } from "./launch.js";
 import type { StoredTokens, TokenStore } from "./token-store.js";
 import { refreshTokens as defaultRefresh, EndpointError, type TokenResult } from "./oauth.js";
 import { discoverEndpoints, type Endpoints } from "./discovery.js";
@@ -21,8 +22,7 @@ export interface AuthProvider {
 
 export class LoginRequiredError extends Error {
   constructor(message?: string) {
-    const script = process.argv[1] ? resolve(process.argv[1]) : "<path>/build/index.js";
-    super(message ?? `Not logged in to WordPress, or the login expired. Run: node ${script} login`);
+    super(message ?? `Not logged in to WordPress, or the login expired. Run: ${loginCommandFor("login")}`);
     this.name = "LoginRequiredError";
   }
 }

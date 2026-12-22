@@ -1,9 +1,17 @@
 {
   "name": "wordpress-mcp-server",
-  "version": "2.0.0",
+  "version": "2.0.1",
   "description": "WordPress MCP Server with comprehensive API support",
   "type": "module",
   "main": "build/index.js",
+  "bin": {
+    "wordpress-mcp": "build/index.js"
+  },
+  "files": [
+    "build/",
+    "README.md",
+    "LICENSE"
+  ],
   "engines": {
     "node": ">=20"
   },
@@ -11,7 +19,8 @@
     "build": "tsc",
     "start": "node build/index.js",
     "dev": "tsc -w",
-    "test": "vitest run"
+    "test": "vitest run",
+    "prepack": "npm run build"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.29.0",
