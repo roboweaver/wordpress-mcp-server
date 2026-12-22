@@ -34,29 +34,27 @@ Credentials and the target site URL are **not** part of the tool surface. The si
 ## Installation
 Install the three pieces in this order: (1) the IndieAuth plugin, (2) the `accuweaver-mcp-auth` plugin, (3) this server. Steps 1 and 2 are WordPress plugins (see [WordPress configuration](#wordpress-configuration)); this section covers step 3.
 
-### From a release (recommended)
-1. Download the tarball and checksum from the [latest release](https://github.com/roboweaver/wordpress-mcp-server/releases/latest):
-   ```bash
-   curl -LO https://github.com/roboweaver/wordpress-mcp-server/releases/latest/download/wordpress-mcp-server.tar.gz
-   curl -LO https://github.com/roboweaver/wordpress-mcp-server/releases/latest/download/SHA256SUMS
-   shasum -a 256 -c SHA256SUMS --ignore-missing
-   ```
-   To pin a version, download `wordpress-mcp-server-X.Y.Z.tar.gz` from that release instead.
-2. Extract and install the production dependencies (Node.js 20+):
-   ```bash
-   tar -xzf wordpress-mcp-server.tar.gz
-   cd wordpress-mcp-server-X.Y.Z
-   npm ci --omit=dev
-   ```
-3. Point your MCP configuration at `build/index.js` (see [MCP configuration](#mcp-configuration)).
+### With npx (recommended)
+Requires Node.js 20+. Nothing is published to the npm registry; npx installs straight from the GitHub release, pinned to an exact version. Your MCP client runs the command for you (see [MCP configuration](#mcp-configuration)); the command is:
+```bash
+npx -y https://github.com/roboweaver/wordpress-mcp-server/releases/download/v2.0.1/wordpress-mcp-server-2.0.1.tgz
+```
 
-### From source
+> **Warning: never run `npx wordpress-mcp-server` or `npm i wordpress-mcp-server`.** The npm registry name `wordpress-mcp-server` belongs to an unrelated third party. Always use the full release URL above.
+
+- The first start downloads the dependencies and is slower; later starts use the npx cache.
+- **To update**, change the version in the URL (both places: the `v2.0.1` tag and the `2.0.1` in the file name) to the new release. The URL is the pin.
+- Checksums for each release are in `SHA256SUMS` on the [release page](https://github.com/roboweaver/wordpress-mcp-server/releases).
+- GUI apps such as Kiro may not inherit your shell `PATH`. If the server does not start, use the absolute path of npx as `command` (for example `/opt/homebrew/bin/npx`, or the output of `which npx`).
+
+### From source (alternative)
 ```bash
 git clone https://github.com/roboweaver/wordpress-mcp-server.git
 cd wordpress-mcp-server
 npm ci
 npm run build
 ```
+Then run `node path/to/wordpress-mcp-server/build/index.js` (see [MCP configuration](#mcp-configuration)).
 ## WordPress configuration
 1. Install and activate the **IndieAuth** plugin (slug `indieauth`, 5.1.0 tested). It is open source and acts as the OAuth 2.0 server with PKCE, refresh tokens and token revocation. No client registration or secret is needed: IndieAuth clients are public and identified by a URL.
 2. Install and activate **`accuweaver-mcp-auth`** from [roboweaver/accuweaver-mcp-auth](https://github.com/roboweaver/accuweaver-mcp-auth): download <https://github.com/roboweaver/accuweaver-mcp-auth/releases/latest/download/accuweaver-mcp-auth.zip> and upload it under **Plugins → Add New → Upload Plugin** (choose "Replace current with uploaded" when updating). It requires IndieAuth and does nothing but show an admin notice if IndieAuth is inactive. It:
@@ -117,8 +115,9 @@ The server can start the browser login itself (see [Automatic login](#automatic-
 ```bash
 WP_SITE_URL=https://example.com \
 WP_OAUTH_CLIENT_ID=https://example.com/wp-json/accuweaver-mcp/v1/client \
-  node path/to/wordpress-mcp-server/build/index.js login
+  npx -y https://github.com/roboweaver/wordpress-mcp-server/releases/download/v2.0.1/wordpress-mcp-server-2.0.1.tgz login
 ```
+From a source checkout, use `node path/to/wordpress-mcp-server/build/index.js login` instead. The messages the server prints show the form that matches how it was started.
 The command discovers the authorization server (see below), prints the WordPress authorize URL to stderr and opens it in your browser (use `--no-browser` to skip opening). You log in on the WordPress page and approve the request, and WordPress redirects to `http://127.0.0.1:<port>/callback`, which the command listens on once. The command then exchanges the code (PKCE S256, no client secret), stores the tokens in the Keychain, and exits 0.
 Endpoint discovery runs only at `login`, `logout` and refresh, never at startup. Order: explicit `WP_OAUTH_*_URL` overrides, then the `Link: rel="indieauth-metadata"` header of the site home page, then `/.well-known/oauth-authorization-server/wp-json/indieauth/1.0`, then `/.well-known/oauth-authorization-server`, then `/.well-known/openid-configuration`. Redirects are never followed. The metadata must advertise `S256` and every endpoint must be on the `WP_SITE_URL` origin, or the login is refused.
 
@@ -126,7 +125,7 @@ If WordPress is installed in a subdirectory and discovery fails, set `WP_OAUTH_A
 
 **Client document check.** At login (the `login` command, automatic login and the login tool), before the browser opens, the server fetches the client document at `WP_OAUTH_CLIENT_ID` (same safety rules as other requests: HTTPS unless `WP_ALLOW_INSECURE_HTTP` allows loopback, no redirects, 8 s timeout, 256 KB cap, one request per attempt) and stops with a clear message if its `redirect_uris` does not list `http://127.0.0.1:<WP_OAUTH_REDIRECT_PORT>/callback`. If `WP_OAUTH_CLIENT_ID` is not fetchable under those rules (for example a container-internal host name such as `http://wordpress/...`), or the document cannot be fetched or read, the check is skipped, the login continues and a line is written to the server log, because WordPress checks the same document at approval. There is no check at startup. Loaded tokens are cached in memory for 5 seconds, so a login or logout from another process is noticed within that time.
 If the port is busy the command exits with "another login may be in progress or the port is in use". There is no random-port fallback, because the client document lists one redirect URI.
-When a tool call finds no usable token and automatic login is off, disabled by a logout, or cannot run, it returns "Not logged in to WordPress, or the login expired. Run: node ... login". There is no retry loop and no startup probe. After you log in, tool calls work without restarting the server. An expired access token or a 401 triggers at most one refresh using the stored refresh token. If the server rejects the refresh token (400/401 `invalid_grant`, for example because it was revoked), the same "login required" message appears and later calls make no network request until a new token is stored. Temporary failures (timeout, DNS, 5xx, discovery) return a normal "try again" error and do not latch. If a rotated token cannot be saved to the Keychain, it is kept in memory for the running server and a warning is written to the server log. Refresh runs under a cross-process lock that contains a unique owner token; a process waits up to 45 s for the lock and then returns a "busy, try again" error (shorter than a typical 60 s MCP client timeout; the holder's refresh, which can take about 60 s, still completes for the next call), and locks older than 2 minutes are removed through a claim file, so after a crash refreshes can fail for up to 2 minutes. If an access token is rejected and the refresh fails temporarily, the next call tries the refresh again instead of asking you to log in. Each Keychain call times out after 10 s with a message to unlock the Keychain. A wrong or missing `state` on the login callback gets a 400 and the login keeps waiting until it times out. WordPress REST requests time out after 30 s and responses over 20 MB are rejected.
+When a tool call finds no usable token and automatic login is off, disabled by a logout, or cannot run, it returns "Not logged in to WordPress, or the login expired. Run: npx -y <release URL> login" (or `node ... login` from source). There is no retry loop and no startup probe. After you log in, tool calls work without restarting the server. An expired access token or a 401 triggers at most one refresh using the stored refresh token. If the server rejects the refresh token (400/401 `invalid_grant`, for example because it was revoked), the same "login required" message appears and later calls make no network request until a new token is stored. Temporary failures (timeout, DNS, 5xx, discovery) return a normal "try again" error and do not latch. If a rotated token cannot be saved to the Keychain, it is kept in memory for the running server and a warning is written to the server log. Refresh runs under a cross-process lock that contains a unique owner token; a process waits up to 45 s for the lock and then returns a "busy, try again" error (shorter than a typical 60 s MCP client timeout; the holder's refresh, which can take about 60 s, still completes for the next call), and locks older than 2 minutes are removed through a claim file, so after a crash refreshes can fail for up to 2 minutes. If an access token is rejected and the refresh fails temporarily, the next call tries the refresh again instead of asking you to log in. Each Keychain call times out after 10 s with a message to unlock the Keychain. A wrong or missing `state` on the login callback gets a 400 and the login keeps waiting until it times out. WordPress REST requests time out after 30 s and responses over 20 MB are rejected.
 ### Automatic login
 On macOS the server starts the login itself, so Reconnect in your MCP client takes you to the WordPress approval page. Set `WP_OAUTH_AUTO_LOGIN=false` to turn this off. Stdout stays reserved for MCP; everything is logged to stderr and the [server log](#server-log), and no reply contains the login URL.
 
@@ -136,7 +135,7 @@ On macOS the server starts the login itself, so Reconnect in your MCP client tak
 - **Cooldown.** One automatic launch per site every 120 s, across processes. Reconnecting again inside that window opens nothing; run the `login` command to retry immediately.
 - **Logout marker.** `logout` writes a marker in `~/.wordpress-mcp`; while it exists no automatic login starts. A successful `login` removes it. After an explicit logout, use the `login` tool or run the `login` command. Tool replies say why no login page opened: you logged out with `logout`, automatic login is off (`WP_OAUTH_AUTO_LOGIN=false`), the platform is not macOS, a login is already pending, no browser could be opened, or one started a moment ago.
 - **`login` tool.** Opens the browser login on request (the model is told to call it only when you ask to log in or a tool reported that login is required). It returns within 15 s without waiting for you, uses the same port 53682 guard (parallel servers open at most one browser), clears the logout marker after a successful login, and ignores the 120 s cooldown but not a 10 s minimum gap between launches. If you are already logged in it says so and opens nothing; it also opens a login without `force` when the server rejected the stored token (a 401 with no working refresh, or a revoked refresh token). The optional `force` argument logs in again. It never returns the login URL. If a start fails, a one-line reason (message only) is written to the server log.
-  - **Overriding a logout, auto-login off, or `force`.** In these cases the server asks you to confirm through MCP form elicitation and opens nothing unless you accept (declined, cancelled, or no answer in 60 s means no login page). Kiro declares form elicitation (confirmed in the server log). **The server fails closed:** a client that does not declare form elicitation (none, or URL-only) cannot be asked, so the login is not started; the reply tells the model not to retry and tells you to run `node <path>/build/index.js login` yourself. When a logout or `WP_OAUTH_AUTO_LOGIN=false` blocks a request, the reply tells the model to ask you whether to sign in again rather than to call `login`.
+  - **Overriding a logout, auto-login off, or `force`.** In these cases the server asks you to confirm through MCP form elicitation and opens nothing unless you accept (declined, cancelled, or no answer in 60 s means no login page). Kiro declares form elicitation (confirmed in the server log). **The server fails closed:** a client that does not declare form elicitation (none, or URL-only) cannot be asked, so the login is not started; the reply tells the model not to retry and tells you to run the `login` command yourself (`npx -y <release URL> login`, or `node <path>/build/index.js login` from source). When a logout or `WP_OAUTH_AUTO_LOGIN=false` blocks a request, the reply tells the model to ask you whether to sign in again rather than to call `login`.
   - **`WP_MCP_LOGIN_NO_CONFIRM=true` (opt-in, off by default).** Lets the tool open the login without confirmation when the client cannot ask. Risk: a prompt-injected model can then open a WordPress approval tab on your Mac after you logged out. It cannot approve it, receive the URL, or obtain a token. Leave it unset unless your client has no elicitation and you accept that.
   - **Confirmation log.** The outcome is written to the server log: asked, accepted, declined, cancelled, timed out, failed, or unavailable (blocked). No URLs or secrets.
 - **No GUI.** With `SSH_CONNECTION`, `SSH_CLIENT` or `SSH_TTY` set, or when `open` fails, no browser is opened and the reply tells you to run the `login` command. The listener stays on port 53682 until it times out (5 minutes) or the server exits, so a terminal `login` reports "port busy" until then.
@@ -146,8 +145,9 @@ On macOS the server starts the login itself, so Reconnect in your MCP client tak
 
 ### Logging out
 ```bash
-node path/to/wordpress-mcp-server/build/index.js logout
+npx -y https://github.com/roboweaver/wordpress-mcp-server/releases/download/v2.0.1/wordpress-mcp-server-2.0.1.tgz logout
 ```
+From a source checkout: `node path/to/wordpress-mcp-server/build/index.js logout`.
 `logout` also writes the logout marker that suppresses automatic login. It revokes the refresh token and then the access token at the server's revocation endpoint (RFC 7009), then always removes the Keychain entry. If the server has no revocation endpoint or the call fails, it says the tokens were removed locally only and exits 1. It never prints tokens. Logging out of WordPress in the browser also revokes the MCP tokens (see [Logout revocation scope](#logout-revocation-scope)).
 ### Token storage
 Tokens are stored in the macOS Keychain under service `wordpress-mcp-oauth`, account = the site origin (`https://example.com`). A client secret, if one is used, is stored under the account `https://example.com#client-secret`. Writes go through `security -i` on stdin, so secrets never appear in process arguments. `logout` removes the token entry. Logging in again overwrites the stored token without revoking the earlier one; run `logout` first if you want that.
@@ -157,13 +157,12 @@ Tokens are stored in the macOS Keychain under service `wordpress-mcp-oauth`, acc
 - **Not yet tested here:** HTTPS sites and Wordfence on a live site (see the end-to-end results file for what was run).
 ## MCP configuration
 Add the server to your MCP settings. No credential goes in `env`; log in once with the `login` command above (and use `logout` when done):
-
 ```json
 {
   "mcpServers": {
     "wordpress": {
-      "command": "node",
-      "args": ["path/to/wordpress-mcp-server/build/index.js"],
+      "command": "npx",
+      "args": ["-y", "https://github.com/roboweaver/wordpress-mcp-server/releases/download/v2.0.1/wordpress-mcp-server-2.0.1.tgz"],
       "env": {
         "WP_SITE_URL": "https://example.com",
         "WP_OAUTH_CLIENT_ID": "https://example.com/wp-json/accuweaver-mcp/v1/client"
@@ -172,6 +171,9 @@ Add the server to your MCP settings. No credential goes in `env`; log in once wi
   }
 }
 ```
+If Kiro or another GUI app cannot find `npx`, set `"command"` to its absolute path (for example `/opt/homebrew/bin/npx`, or the output of `which npx`).
+
+From a source checkout, use `"command": "node"` and `"args": ["path/to/wordpress-mcp-server/build/index.js"]` with the same `env`.
 
 ## Available tools
 

@@ -1,5 +1,5 @@
 import { createServer } from "node:net";
-import { resolve } from "node:path";
+import { loginCommandFor } from "./launch.js";
 import type { WPConfig } from "./config.js";
 import type { StoredTokens, TokenStore } from "./token-store.js";
 import type { Endpoints, HttpGet } from "./discovery.js";
@@ -87,8 +87,7 @@ export const PENDING_STATUSES: readonly AutoLoginStatus[] = ["opened", "starting
 /** Statuses where no login was started and the message explains why. */
 export const BLOCKED_STATUSES: readonly AutoLoginStatus[] = ["disabled", "unsupported", "logged-out", "declined", "failed"];
 function loginCommand(): string {
-  const script = process.argv[1] ? resolve(process.argv[1]) : "<path>/build/index.js";
-  return `node ${script} login`;
+  return loginCommandFor("login");
 }
 /** Reply when the client cannot show a confirmation, so the login tool fails closed. Contains no URL. */
 export function unconfirmableMessage(): string {

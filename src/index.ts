@@ -8,6 +8,7 @@ import { AppPasswordProvider, AutoLoginProvider, OAuthProvider, type AuthProvide
 import { KeychainTokenStore } from "./token-store.js";
 import { runLogin, runLogout, systemOpenBrowser } from "./login.js";
 import { AutoLoginManager, confirmWithClient, guiOpenBrowser, runLoginTool } from "./auto-login.js";
+import { packageVersion } from "./launch.js";
 import { toolError } from "./tool-errors.js";
 import { fatalStackLine, initLogger, logLine } from "./logger.js";
 import { clearLoggedOut, markLoggedOut } from "./login-state.js";
@@ -156,7 +157,7 @@ interface WPPostStatsData {
 // Create server instance
 const server = new McpServer({
   name: "wordpress",
-  version: "2.0.0",
+  version: packageVersion(),
 }, {
   capabilities: {
     resources: {},

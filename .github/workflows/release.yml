@@ -33,30 +33,51 @@ jobs:
       - run: npm ci
       - run: npm run build
       - run: npm test
-      - name: Package tarball
+      - name: Pack release tarball
         run: |
-          NAME="wordpress-mcp-server-${VERSION}"
-          mkdir -p "dist/${NAME}"
-          cp -R build package.json package-lock.json README.md LICENSE "dist/${NAME}/"
-          tar -C dist -czf "dist/${NAME}.tar.gz" "${NAME}"
-          cp "dist/${NAME}.tar.gz" dist/wordpress-mcp-server.tar.gz
+          mkdir -p dist
+          npm pack --pack-destination dist
           cd dist
-          sha256sum "${NAME}.tar.gz" wordpress-mcp-server.tar.gz > SHA256SUMS
+          test -f "wordpress-mcp-server-${VERSION}.tgz"
+          cp "wordpress-mcp-server-${VERSION}.tgz" wordpress-mcp-server.tgz
+          sha256sum "wordpress-mcp-server-${VERSION}.tgz" wordpress-mcp-server.tgz > SHA256SUMS
           cat SHA256SUMS
-      - name: Smoke-test the tarball install
+      - name: Smoke-test npx install and MCP initialize
         run: |
-          mkdir smoke && tar -C smoke -xzf dist/wordpress-mcp-server.tar.gz
-          cd "smoke/wordpress-mcp-server-${VERSION}"
-          npm ci --omit=dev
-          test -f build/index.js
+          TGZ="$PWD/dist/wordpress-mcp-server-${VERSION}.tgz"
+          SMOKE="$(mktemp -d)"
+          cd "$SMOKE"
+          # No site is contacted: startup makes no network call, and auto-login is off.
+          export HOME="$SMOKE/home" WP_SITE_URL=https://example.invalid \
+            WP_OAUTH_CLIENT_ID=https://example.invalid/client WP_OAUTH_AUTO_LOGIN=false WP_MCP_LOG_FILE=off
+          mkdir -p "$HOME"
+          TGZ="$TGZ" node --input-type=module -e '
+            import { spawn } from "node:child_process";
+            const p = spawn("npx", ["-y", "file:" + process.env.TGZ], { stdio: ["pipe", "pipe", "inherit"] });
+            const timer = setTimeout(() => { console.error("no initialize reply in 120 s"); p.kill(); process.exit(1); }, 120000);
+            let buf = "";
+            p.stdout.on("data", (d) => {
+              buf += d;
+              for (const line of buf.split("\n")) {
+                if (!line.trim()) continue;
+                let m; try { m = JSON.parse(line); } catch { continue; }
+                if (m.id === 1 && m.result?.serverInfo) {
+                  console.log("initialize OK:", JSON.stringify(m.result.serverInfo));
+                  clearTimeout(timer); p.kill(); process.exit(0);
+                }
+              }
+            });
+            p.on("exit", (c) => { console.error("server exited early", c); process.exit(1); });
+            p.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "smoke", version: "0" } } }) + "\n");
+          '
       - name: Publish release
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
         run: |
           gh release create "$TAG" \
-            "dist/wordpress-mcp-server-${VERSION}.tar.gz" \
-            dist/wordpress-mcp-server.tar.gz \
+            "dist/wordpress-mcp-server-${VERSION}.tgz" \
+            dist/wordpress-mcp-server.tgz \
             dist/SHA256SUMS \
             --repo "$GITHUB_REPOSITORY" \
             --title "$TAG" \
