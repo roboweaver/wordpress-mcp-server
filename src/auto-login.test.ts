@@ -8,9 +8,9 @@ import type { WPConfig } from "./config.js";
 import type { HttpPost } from "./oauth.js";
 import type { HttpGet } from "./discovery.js";
 import { MemoryTokenStore, type StoredTokens } from "./token-store.js";
-import { markLoggedOut, isLoggedOut, writeLastLaunch, readLastLaunch } from "./login-state.js";
+import { markLoggedOut, isLoggedOut, writeLastLaunch, readLastLaunch, stateKey } from "./login-state.js";
 import {
-  AutoLoginManager, assessTokens, confirmWithClient, runLoginTool, guiOpenBrowser, validateOpenUrl, PENDING_STATUSES, STARTUP_REFRESH_GRACE_MS, MIN_PROMPT_INTERVAL_MS,
+  AutoLoginManager, assessTokens, confirmWithClient, runLoginTool, runLogoutTool, guiOpenBrowser, validateOpenUrl, PENDING_STATUSES, STARTUP_REFRESH_GRACE_MS, MIN_PROMPT_INTERVAL_MS,
   type AutoLoginDeps,
 } from "./auto-login.js";
 const NOW = 10_000_000_000;
@@ -275,14 +275,58 @@ describe("no GUI", () => {
   });
 });
 describe("suppression", () => {
-  it("a logged-out marker suppresses auto login at startup and on tool calls", async () => {
+  it("a logged-out marker suppresses tool-triggered auto login and is kept", async () => {
     const s = await setup();
     await markLoggedOut(s.config.siteUrl, dir);
     const m = s.make();
-    expect((await m.onStartup())?.status).toBe("logged-out");
     expect((await m.requestLogin("tool")).status).toBe("logged-out");
     expect(s.opened).toHaveLength(0);
     expect(await portFree(s.port)).toBe(true);
+    expect(await isLoggedOut(s.config.siteUrl, dir)).toBe(true);
+  });
+  it("startup after a logout consumes the marker and opens the switch-user URL once", async () => {
+    const s = await setup();
+    await markLoggedOut(s.config.siteUrl, dir);
+    const m = s.make();
+    expect((await m.onStartup())?.status).toBe("opened");
+    expect(s.opened).toHaveLength(1);
+    const u = new URL(s.opened[0]);
+    expect(u.pathname).toBe("/wp-login.php");
+    expect(u.searchParams.get("action")).toBe("logout");
+    expect(new URL(u.searchParams.get("redirect_to")!).pathname).toBe("/oauth/authorize/");
+    expect(await isLoggedOut(s.config.siteUrl, dir)).toBe(false);
+    // Tool-triggered requests in the same process do not relaunch (a login is pending).
+    expect((await m.requestLogin("tool")).status).not.toBe("failed");
+    expect(s.opened).toHaveLength(1);
+  });
+  it("a second process after the consumed marker does not open again", async () => {
+    const s = await setup();
+    await markLoggedOut(s.config.siteUrl, dir);
+    await s.make().onStartup();
+    expect(s.opened).toHaveLength(1);
+    const r = await s.make().onStartup();
+    expect(s.opened).toHaveLength(1);
+    expect(["pending-elsewhere", "cooldown"]).toContain(r?.status);
+  });
+  it("startup with WP_OAUTH_AUTO_LOGIN=false or on non-macOS keeps the marker and opens nothing", async () => {
+    const off = await setup({ oauthAutoLogin: false });
+    await markLoggedOut(off.config.siteUrl, dir);
+    expect((await off.make().onStartup())?.status).toBe("disabled");
+    expect(await isLoggedOut(off.config.siteUrl, dir)).toBe(true);
+    const lin = await setup();
+    await markLoggedOut(lin.config.siteUrl, dir);
+    expect((await lin.make({ platform: "linux" }).onStartup())?.status).toBe("unsupported");
+    expect(await isLoggedOut(lin.config.siteUrl, dir)).toBe(true);
+    expect(off.opened.length + lin.opened.length).toBe(0);
+  });
+  it("startup without a logout keeps the plain authorize URL and the cooldown", async () => {
+    const s = await setup();
+    await writeLastLaunch(s.config.siteUrl, NOW - 1000, dir);
+    expect((await s.make().onStartup())?.status).toBe("cooldown");
+    expect(s.opened).toHaveLength(0);
+    const s2 = await setup();
+    await s2.make().onStartup();
+    expect(new URL(s2.opened[0]).pathname).toBe("/oauth/authorize/");
   });
   it("oauthAutoLogin=false disables it", async () => {
     const s = await setup({ oauthAutoLogin: false });
@@ -313,8 +357,8 @@ describe("reason messages", () => {
     const s = await setup();
     await markLoggedOut(s.config.siteUrl, dir);
     const r = await s.make().requestLogin("tool");
-    expect(r.message).toMatch(/logged out .*logout command/);
-    expect(r.message).toMatch(/will not open a login page by itself/);
+    expect(r.message).toMatch(/logged out of this WordPress site/);
+    expect(r.message).toMatch(/next time the MCP server reconnects or restarts/);
     expect(r.message).toMatch(/node .* login/);
     expect(r.message).toMatch(/Ask the user whether/);
     expect(r.message).not.toMatch(/use the login tool/i);
@@ -770,5 +814,134 @@ describe("review findings: prompt rate limit and blocked-before-busy", () => {
     const m = s.make();
     const rs = await Promise.all([m.requestLogin("tool"), m.requestLogin("tool")]);
     expect(rs.map((r) => r.status)).toEqual(["logged-out", "logged-out"]);
+  });
+});
+
+describe("login tool switchUser", () => {
+  it("asks for confirmation even when logged in, then opens the switch-user URL", async () => {
+    const s = await setup();
+    s.store.tokens = { accessToken: "AT", expiresAt: NOW + 3_600_000 };
+    const confirmOverride = vi.fn(async () => true);
+    const r = await s.make({ confirmOverride }).loginNow({ switchUser: true });
+    expect(r.status).toBe("opened");
+    expect(confirmOverride).toHaveBeenCalledWith("switch");
+    expect(new URL(s.opened[0]).pathname).toBe("/wp-login.php");
+    expect(r.message).not.toMatch(/https?:\/\//);
+  });
+  it("declined opens nothing; unavailable fails closed", async () => {
+    const s = await setup();
+    s.store.tokens = { accessToken: "AT", expiresAt: NOW + 3_600_000 };
+    expect((await s.make({ confirmOverride: async () => false }).loginNow({ switchUser: true })).status).toBe("declined");
+    const s2 = await setup();
+    s2.store.tokens = { accessToken: "AT", expiresAt: NOW + 3_600_000 };
+    expect((await s2.make({ confirmOverride: async () => "unavailable" }).loginNow({ switchUser: true })).status).toBe("declined");
+    expect(s.opened.length + s2.opened.length).toBe(0);
+  });
+  it("does not show the prompt again within the minimum interval", async () => {
+    const s = await setup();
+    const confirmOverride = vi.fn(async () => false);
+    const m = s.make({ confirmOverride });
+    await m.loginNow({ switchUser: true });
+    expect((await m.loginNow({ switchUser: true })).status).toBe("declined");
+    expect(confirmOverride).toHaveBeenCalledTimes(1);
+  });
+  it("runLoginTool forwards switchUser", async () => {
+    const loginNow = vi.fn(async () => ({ status: "opened" as const, message: "ok" }));
+    await runLoginTool({ loginNow }, false, () => undefined, true);
+    expect(loginNow).toHaveBeenCalledWith({ force: false, switchUser: true });
+  });
+  it("confirmWithClient accepts kind switch and logout", async () => {
+    const ask = vi.fn(async () => ({ action: "accept" }));
+    const d = { capability: () => ({ form: {} }), ask, log: () => undefined };
+    expect(await confirmWithClient(d, "switch")).toBe(true);
+    expect(await confirmWithClient(d, "logout")).toBe(true);
+    expect(ask).toHaveBeenNthCalledWith(1, "switch");
+  });
+});
+describe("logout tool", () => {
+  const SECRETS = /AT-OLD|RT-OLD/;
+  async function withLogin(over: Partial<AutoLoginDeps> = {}) {
+    const s = await setup();
+    s.store.tokens = { accessToken: "AT-OLD", refreshToken: "RT-OLD", expiresAt: NOW + 3_600_000 };
+    const revoked: string[] = [];
+    const http = (async (req: { data: string }) => {
+      const p = new URLSearchParams(req.data);
+      revoked.push(`${p.get("token_type_hint")}`);
+      return { status: 200, data: {}, headers: {} };
+    }) as unknown as HttpPost;
+    const discover = async () => ({ authorize: `${s.config.siteUrl}/a`, token: `${s.config.siteUrl}/t`, revocation: `${s.config.siteUrl}/r` });
+    const onLoggedOut = vi.fn();
+    const m = s.make({ http, discover, onLoggedOut, ...over });
+    return { s, m, revoked, onLoggedOut };
+  }
+  it("revokes refresh then access token, clears the store, marks logged out, clears the launch record", async () => {
+    const { s, m, revoked, onLoggedOut } = await withLogin();
+    await writeLastLaunch(s.config.siteUrl, NOW, dir);
+    const out = await runLogoutTool(m);
+    expect(revoked).toEqual(["refresh_token", "access_token"]);
+    expect(await s.store.load()).toBeNull();
+    expect(await isLoggedOut(s.config.siteUrl, dir)).toBe(true);
+    expect(await readLastLaunch(s.config.siteUrl, dir)).toBeNull();
+    expect(onLoggedOut).toHaveBeenCalledTimes(1);
+    expect(out).toMatch(/revoked at the server and removed locally/);
+    expect(out).toMatch(/next time the MCP server reconnects or restarts/);
+    expect(out).not.toMatch(SECRETS);
+    expect(s.logs.join("\n")).not.toMatch(SECRETS);
+  });
+  it("cancels a pending login", async () => {
+    const { s, m } = await withLogin();
+    s.store.tokens = null as never;
+    await m.requestLogin("tool");
+    expect(await portFree(s.port)).toBe(false);
+    s.store.tokens = { accessToken: "AT-OLD", expiresAt: NOW + 3_600_000 };
+    await m.logoutNow();
+    await vi.waitFor(async () => expect(await portFree(s.port)).toBe(true));
+  });
+  it("a declined confirmation changes nothing", async () => {
+    const confirmOverride = vi.fn(async () => false);
+    const { s, m, revoked, onLoggedOut } = await withLogin({ confirmOverride });
+    const out = await runLogoutTool(m);
+    expect(confirmOverride).toHaveBeenCalledWith("logout");
+    expect(revoked).toEqual([]);
+    expect(await s.store.load()).not.toBeNull();
+    expect(await isLoggedOut(s.config.siteUrl, dir)).toBe(false);
+    expect(onLoggedOut).not.toHaveBeenCalled();
+    expect(out).toMatch(/did not confirm/);
+  });
+  it("still logs out when the client cannot ask", async () => {
+    const { s, m } = await withLogin({ confirmOverride: async () => "unavailable" });
+    await runLogoutTool(m);
+    expect(await s.store.load()).toBeNull();
+    expect(await isLoggedOut(s.config.siteUrl, dir)).toBe(true);
+  });
+  it("says removed locally only when revocation fails", async () => {
+    const { s, m } = await withLogin({ http: (async () => { throw new Error("down"); }) as unknown as HttpPost });
+    const out = await runLogoutTool(m);
+    expect(out).toMatch(/removed locally only/);
+    expect(await s.store.load()).toBeNull();
+  });
+  it("says nothing to revoke when there is no stored login", async () => {
+    const { s, m } = await withLogin();
+    s.store.tokens = null as never;
+    const out = await runLogoutTool(m);
+    expect(out).toMatch(/nothing to revoke/);
+    expect(await isLoggedOut(s.config.siteUrl, dir)).toBe(true);
+  });
+  it("after the tool, startup opens the login automatically and tool calls stay blocked", async () => {
+    const { s, m } = await withLogin();
+    await m.logoutNow();
+    expect((await m.requestLogin("tool")).status).toBe("logged-out");
+    expect(s.opened).toHaveLength(0);
+    expect((await s.make({ http: undefined }).onStartup())?.status).toBe("opened");
+    expect(s.opened).toHaveLength(1);
+    expect(stateKey(s.config.siteUrl)).toBeTruthy();
+  });
+  it("reports an application-password server and logs a throwing logout without detail", async () => {
+    const s = await setup({ authMethod: "app-password" });
+    expect(await s.make().logoutNow()).toMatch(/application password/);
+    const logErr = vi.fn();
+    const out = await runLogoutTool({ logoutNow: async () => { throw new Error("boom AT-OLD"); } }, logErr);
+    expect(out).toMatch(/logout failed/i);
+    expect(out).not.toMatch(/AT-OLD/);
   });
 });

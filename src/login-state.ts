@@ -49,3 +49,7 @@ export async function readLastLaunch(siteUrl: string, dir: string = defaultState
 export async function writeLastLaunch(siteUrl: string, at: number, dir: string = defaultStateDir()): Promise<void> {
   await write(launchPath(siteUrl, dir), dir, JSON.stringify({ launchedAt: at }));
 }
+/** Removes the launch record so the next launch is not held back by the cooldown. Missing record is fine. */
+export async function clearLastLaunch(siteUrl: string, dir: string = defaultStateDir()): Promise<void> {
+  await fs.unlink(launchPath(siteUrl, dir)).catch(() => undefined);
+}

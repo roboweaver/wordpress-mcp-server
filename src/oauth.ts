@@ -74,6 +74,21 @@ export function buildAuthorizeUrl(
   return url.toString();
 }
 
+/**
+ * URL that signs the browser out of WordPress and then continues to the authorize URL, so a different user can
+ * sign in. IndieAuth ignores prompt=login and max_age, so they are not sent. Without a nonce, WordPress shows its
+ * "Do you really want to log out?" page and keeps redirect_to; confirming it fires wp_logout, which revokes the
+ * previous user's tokens. The URL stays on the site origin.
+ */
+export function buildSwitchUserUrl(siteUrl: string, authorizeUrl: string): string {
+  const base = new URL(siteUrl);
+  if (!base.pathname.endsWith("/")) base.pathname += "/";
+  const url = new URL("wp-login.php", base);
+  url.searchParams.set("action", "logout");
+  url.searchParams.set("redirect_to", authorizeUrl);
+  return url.toString();
+}
+
 export function parseTokenResponse(data: unknown, now: number = Date.now()): TokenResult {
   const d = data as Record<string, unknown> | null;
   if (!d || typeof d !== "object" || typeof d.access_token !== "string" || d.access_token.length === 0) {

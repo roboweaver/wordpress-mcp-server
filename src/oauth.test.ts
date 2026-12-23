@@ -4,7 +4,7 @@ import net from "node:net";
 import type { AddressInfo } from "node:net";
 import type { WPConfig } from "./config.js";
 import {
-  challengeFor, generatePkce, buildAuthorizeUrl, exchangeCode, refreshTokens,
+  challengeFor, generatePkce, buildAuthorizeUrl, buildSwitchUserUrl, exchangeCode, refreshTokens,
   parseTokenResponse, runLoopbackLogin, revokeToken, PortBusyError,
 } from "./oauth.js";
 
@@ -58,6 +58,19 @@ describe("PKCE and URLs", () => {
     expect(u.searchParams.get("redirect_uri")).toBe("http://127.0.0.1:53682/callback");
     expect(u.searchParams.get("response_type")).toBe("code");
     expect(u.searchParams.get("scope")).toBe("read create update delete media");
+    // IndieAuth ignores these, so they must not be sent (false assurance).
+    expect(u.searchParams.has("prompt")).toBe(false);
+    expect(u.searchParams.has("max_age")).toBe(false);
+  });
+  it("builds a switch-user URL that logs out of WordPress then returns to the authorize URL", () => {
+    const authorize = buildAuthorizeUrl(cfg("http://127.0.0.1:1/oauth/token/"), "http://127.0.0.1:1/auth", "st8", "chal");
+    const u = new URL(buildSwitchUserUrl("http://127.0.0.1:1", authorize));
+    expect(u.origin).toBe("http://127.0.0.1:1");
+    expect(u.pathname).toBe("/wp-login.php");
+    expect(u.searchParams.get("action")).toBe("logout");
+    expect(u.searchParams.get("redirect_to")).toBe(authorize);
+    expect(new URL(buildSwitchUserUrl("https://x.example/blog", "https://x.example/blog/a")).pathname).toBe("/blog/wp-login.php");
+    expect(new URL(buildSwitchUserUrl("https://x.example/blog/", "https://x.example/blog/a")).pathname).toBe("/blog/wp-login.php");
   });
 });
 

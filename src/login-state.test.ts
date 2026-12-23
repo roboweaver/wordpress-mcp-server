@@ -2,7 +2,7 @@ import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { mkdtempSync, rmSync, statSync, writeFileSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { stateKey, markLoggedOut, clearLoggedOut, isLoggedOut, readLastLaunch, writeLastLaunch } from "./login-state.js";
+import { stateKey, markLoggedOut, clearLoggedOut, isLoggedOut, readLastLaunch, writeLastLaunch, clearLastLaunch } from "./login-state.js";
 let dir: string;
 const A = "https://a.example.com";
 const B = "https://b.example.com";
@@ -29,6 +29,14 @@ describe("login-state", () => {
     await writeLastLaunch(A, 12345, dir);
     expect(await readLastLaunch(A, dir)).toBe(12345);
     expect(await readLastLaunch(B, dir)).toBeNull();
+  });
+  it("clearLastLaunch removes the record, only for that site, and tolerates a missing one", async () => {
+    await clearLastLaunch(A, dir); // nothing yet: no throw
+    await writeLastLaunch(A, 5, dir);
+    await writeLastLaunch(B, 6, dir);
+    await clearLastLaunch(A, dir);
+    expect(await readLastLaunch(A, dir)).toBeNull();
+    expect(await readLastLaunch(B, dir)).toBe(6);
   });
   it("creates the dir 0700 and files 0600 and stores only launchedAt", async () => {
     await writeLastLaunch(A, 1, dir);

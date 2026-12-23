@@ -2,7 +2,7 @@ import { execFile } from "node:child_process";
 import type { WPConfig } from "./config.js";
 import type { TokenStore } from "./token-store.js";
 import {
-  buildAuthorizeUrl, exchangeCode, generatePkce, generateState, revokeToken, runLoopbackLogin,
+  buildAuthorizeUrl, buildSwitchUserUrl, exchangeCode, generatePkce, generateState, revokeToken, runLoopbackLogin,
   type HttpPost,
 } from "./oauth.js";
 import { discoverEndpoints, type Endpoints } from "./discovery.js";
@@ -31,6 +31,11 @@ export interface LoginDeps {
   precheck?: () => Promise<void>;
   /** Awaited first in onListening (port already bound). Throw LoginSkipped to abort before any browser opens. */
   beforeLaunch?: () => Promise<void>;
+  /**
+   * Force a fresh WordPress sign-in instead of reusing the browser's WordPress session: the browser is sent through
+   * WordPress logout first. After the new tokens are saved, the previous tokens are revoked (best effort).
+   */
+  switchUser?: boolean;
   /** Called after the tokens were saved successfully. */
   onLoggedIn?: () => Promise<void>;
 }
@@ -62,6 +67,8 @@ export async function runLogin({ config, store, deps }: { config: WPConfig; stor
   const { verifier, challenge } = generatePkce();
   const state = generateState();
   const authorizeUrl = buildAuthorizeUrl(config, endpoints.authorize, state, challenge);
+  const openUrl = deps.switchUser ? buildSwitchUserUrl(config.siteUrl, authorizeUrl) : authorizeUrl;
+  const previous = deps.switchUser ? await store.load().catch(() => null) : null;
 
   const code = await runLoopbackLogin({
     port: config.oauthRedirectPort,
@@ -71,10 +78,10 @@ export async function runLogin({ config, store, deps }: { config: WPConfig; stor
     onListening: async () => {
       await deps.beforeLaunch?.();
       deps.log("Open this URL to log in to WordPress:");
-      deps.log(authorizeUrl);
+      deps.log(openUrl);
       if (!deps.noBrowser) {
         try {
-          await deps.openBrowser(authorizeUrl);
+          await deps.openBrowser(openUrl);
         } catch {
           deps.log("Could not open a browser automatically; open the URL above manually.");
         }
@@ -91,6 +98,9 @@ export async function runLogin({ config, store, deps }: { config: WPConfig; stor
     // The tokens are valid server-side but would be lost; revoke them once, best effort.
     await revokeIssued(config, endpoints, clientSecret, tokens, deps.http);
     throw new Error("Logged in, but the tokens could not be saved to the secure store; they were revoked. Try logging in again.");
+  }
+  if (previous && previous.accessToken !== tokens.accessToken) {
+    await revokeIssued(config, endpoints, clientSecret, previous, deps.http);
   }
   await deps.onLoggedIn?.().catch(() => undefined);
   deps.log(`Logged in to ${config.siteUrl}`);

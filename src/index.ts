@@ -7,11 +7,11 @@ import { createWPRequester } from "./wp-client.js";
 import { AppPasswordProvider, AutoLoginProvider, OAuthProvider, type AuthProvider } from "./auth.js";
 import { KeychainTokenStore } from "./token-store.js";
 import { runLogin, runLogout, systemOpenBrowser } from "./login.js";
-import { AutoLoginManager, confirmWithClient, guiOpenBrowser, runLoginTool } from "./auto-login.js";
+import { AutoLoginManager, confirmWithClient, guiOpenBrowser, runLoginTool, runLogoutTool } from "./auto-login.js";
 import { packageVersion } from "./launch.js";
 import { toolError } from "./tool-errors.js";
 import { fatalStackLine, initLogger, logLine } from "./logger.js";
-import { clearLoggedOut, markLoggedOut } from "./login-state.js";
+import { clearLastLaunch, clearLoggedOut, markLoggedOut } from "./login-state.js";
 import { randomUUID } from "node:crypto";
 
 // ================ INTERFACES ================
@@ -191,12 +191,24 @@ server.tool(
   "Open the WordPress login page in the user's browser. Call this ONLY when the user asks to log in to WordPress, or when another tool reported that login is required (for example after the user ran the logout command). Do not call it otherwise. It returns right away; the user must approve in the browser, then you retry the original request. The reply never contains the login URL.",
   {
     force: z.boolean().optional().default(false).describe("Log in again even if already logged in. Only when the user explicitly asks to re-login."),
+    switchUser: z.boolean().optional().default(false).describe("Sign in as a different WordPress user: the browser is signed out of WordPress first, so its existing WordPress session is not reused. Only when the user explicitly asks to switch user. Always asks the user to confirm."),
   },
-  async ({ force }) => {
+  async ({ force, switchUser }) => {
     if (!loginManager) {
       return { content: [{ type: "text", text: "Login is not needed: this server uses an application password (WP_AUTH_METHOD=app-password)." }] };
     }
-    return { content: [{ type: "text", text: await runLoginTool(loginManager, force) }] };
+    return { content: [{ type: "text", text: await runLoginTool(loginManager, force, undefined, switchUser) }] };
+  }
+);
+server.tool(
+  "logout",
+  "Log out of WordPress: revokes the stored tokens at the server and removes them from the macOS Keychain. Call this ONLY when the user asks to log out or to remove the stored WordPress login. It may ask the user to confirm. Afterwards the login page opens by itself the next time the MCP server reconnects or restarts; do not call login to undo it.",
+  {},
+  async () => {
+    if (!loginManager) {
+      return { content: [{ type: "text", text: "Logout is not needed: this server uses an application password (WP_AUTH_METHOD=app-password)." }] };
+    }
+    return { content: [{ type: "text", text: await runLogoutTool(loginManager) }] };
   }
 );
 // ================ USER TOOLS ================
@@ -1781,6 +1793,7 @@ async function main() {
           openBrowser: systemOpenBrowser,
           env: process.env,
           noBrowser: process.argv.includes("--no-browser"),
+          switchUser: process.argv.includes("--switch-user"),
           onLoggedIn: () => clearLoggedOut(config.siteUrl),
         },
       });
@@ -1795,7 +1808,11 @@ async function main() {
       const revoked = await runLogout({
         config,
         store: new KeychainTokenStore(config.siteUrl),
-        deps: { log: (line) => console.error(line), onLoggedOut: () => markLoggedOut(config.siteUrl) },
+        deps: { log: (line) => console.error(line), onLoggedOut: async () => {
+            await markLoggedOut(config.siteUrl);
+            await clearLastLaunch(config.siteUrl);
+          },
+        },
       });
       process.exit(revoked ? 0 : 1);
     } catch (error) {
@@ -1817,6 +1834,7 @@ async function main() {
       store,
       loginRequired: () => oauth.isLoginRequired(),
       onLoggedIn: () => oauth.invalidateTokenCache(),
+      onLoggedOut: () => oauth.invalidateTokenCache(),
       // Form elicitation confirms overriding a logout, WP_OAUTH_AUTO_LOGIN=false or `force`. Fails closed when the
       // client cannot show a form (see confirmWithClient); WP_MCP_LOGIN_NO_CONFIRM=true opts out.
       confirmOverride: (kind) =>
@@ -1827,7 +1845,11 @@ async function main() {
               server.server.elicitInput(
                 {
                   mode: "form",
-                  message: k === "force"
+                  message: k === "logout"
+                    ? "A tool asked to log you out of WordPress: the stored login is revoked and removed. Log out?"
+                    : k === "switch"
+                    ? "A tool asked to sign in to WordPress as a different user. Your browser will be signed out of WordPress first. Continue?"
+                    : k === "force"
                     ? "A tool asked to open the WordPress login page again although you are already logged in. Open it?"
                     : "A tool asked to open the WordPress login page, although you logged out or turned automatic login off. Open it?",
                   requestedSchema: { type: "object", properties: {} },

@@ -5,10 +5,10 @@ import type { StoredTokens, TokenStore } from "./token-store.js";
 import type { Endpoints, HttpGet } from "./discovery.js";
 import type { HttpPost } from "./oauth.js";
 import { PortBusyError } from "./oauth.js";
-import { LoginSkipped, runLogin as defaultRunLogin, systemOpenBrowser, type LoginDeps } from "./login.js";
+import { LoginSkipped, runLogin as defaultRunLogin, runLogout as defaultRunLogout, systemOpenBrowser, type LoginDeps } from "./login.js";
 import { ClientDocumentError } from "./client-document.js";
 import { logLine, logLocation } from "./logger.js";
-import { clearLoggedOut, defaultStateDir, isLoggedOut, readLastLaunch, writeLastLaunch } from "./login-state.js";
+import { clearLastLaunch, clearLoggedOut, defaultStateDir, isLoggedOut, markLoggedOut, readLastLaunch, writeLastLaunch } from "./login-state.js";
 /** After this long past access-token expiry an IndieAuth refresh token (about 300 s lifetime) is certainly dead. */
 export const STARTUP_REFRESH_GRACE_MS = 600_000;
 export const COOLDOWN_MS = 120_000;
@@ -114,7 +114,8 @@ function messageFor(status: AutoLoginStatus): string | undefined {
       return "You are logged in to WordPress now. Retry this request.";
     case "logged-out":
       return (
-        "The user logged out of this WordPress site with the logout command, so the server will not open a login page by itself. " +
+        "The user logged out of this WordPress site, so no login page is opened now. " +
+        "The login page opens by itself the next time the MCP server reconnects or restarts. " +
         "Do not call the login tool to undo that. Ask the user whether they want to sign in again; " +
         `they can run: ${loginCommand()}`
       );
@@ -165,8 +166,14 @@ export interface AutoLoginDeps {
    * Asked before the login tool overrides a logout or WP_OAUTH_AUTO_LOGIN=false, or logs in again with `force`. Resolves true to proceed,
    * false when the user declined, "unavailable" when the client cannot ask (fails closed). Must bound its own duration.
    */
-  confirmOverride?: (kind: "override" | "force") => Promise<boolean | "unavailable">;
+  confirmOverride?: (kind: ConfirmKind) => Promise<boolean | "unavailable">;
+  /** Called after the logout tool removed the stored tokens, so cached tokens are dropped at once. */
+  onLoggedOut?: () => void;
+  /** Replaces the logout routine (tests inject it). */
+  runLogout?: typeof defaultRunLogout;
 }
+/** override: login after a logout or opt-out. force: login again while logged in. switch: sign in as another user. logout: the logout tool. */
+export type ConfirmKind = "override" | "force" | "switch" | "logout";
 /** True when something already listens on the loopback port (a login in another process). Binds and releases at once. */
 function portInUse(port: number): Promise<boolean> {
   return new Promise((resolve) => {
@@ -220,12 +227,12 @@ export class AutoLoginManager {
     return (this.deps.platform ?? process.platform) === "darwin";
   }
   /** Gates shared by both triggers. Returns a result when auto login must not run. */
-  private async gate(): Promise<AutoLoginResult | null> {
+  private async gate(opts: { ignoreLoggedOut?: boolean } = {}): Promise<AutoLoginResult | null> {
     const { config } = this.deps;
     if (config.authMethod !== "oauth") return { status: "disabled" };
     if (!config.oauthAutoLogin) return this.result("disabled");
     if (!this.isDarwin()) return this.result("unsupported");
-    if (await isLoggedOut(config.siteUrl, this.stateDir)) return this.result("logged-out");
+    if (!opts.ignoreLoggedOut && (await isLoggedOut(config.siteUrl, this.stateDir))) return this.result("logged-out");
     return null;
   }
   /**
@@ -233,22 +240,31 @@ export class AutoLoginManager {
    * Returns null when no login is needed.
    */
   async onStartup(): Promise<AutoLoginResult | null> {
-    const blocked = await this.gate();
+    const { config } = this.deps;
+    // The logged-out marker means "explicit logout and no process has started since": a start consumes it, once,
+    // and then opens a fresh sign-in (switch user) so the browser's old WordPress session is not reused silently.
+    // Disabled and unsupported setups keep the marker.
+    const blocked = await this.gate({ ignoreLoggedOut: true });
     if (blocked) return blocked;
+    const afterLogout = await isLoggedOut(config.siteUrl, this.stateDir);
+    if (afterLogout) await clearLoggedOut(config.siteUrl, this.stateDir);
     const tokens = await this.loadTokens();
     if (assessTokens(tokens, this.now(), { hasEndpointOverrides: this.hasEndpointOverrides }) !== "dead") return null;
-    return this.requestLogin("startup");
+    return this.requestLogin("startup", { switchUser: afterLogout, ignoreLoggedOut: afterLogout });
   }
   /** Status for a call that hit the busy guard with no launch pending: confirming only while a confirmation is outstanding. */
   private busyStatus(): AutoLoginStatus {
     return this.confirming ? "confirming" : "starting";
   }
   /** Starts a login in the background and waits only for the launch decision (capped at launchWaitMs). */
-  async requestLogin(reason: "startup" | "tool"): Promise<AutoLoginResult> {
+  async requestLogin(
+    reason: "startup" | "tool",
+    opts: { switchUser?: boolean; ignoreLoggedOut?: boolean } = {}
+  ): Promise<AutoLoginResult> {
     // A real in-flight login or confirmation is reported as such. Otherwise the cheap gate runs before the busy guard,
     // so a blocked login is reported as blocked, not as "being started" by a parallel call that is only checking the gate.
     if (this.pending || this.confirming) return this.result(this.pending?.status ?? this.busyStatus());
-    const blocked = await this.gate();
+    const blocked = await this.gate({ ignoreLoggedOut: opts.ignoreLoggedOut });
     if (blocked) return blocked;
     // State may have changed while the gate awaited, so re-read it through a widened type.
     const racing = this.pending as { status: AutoLoginStatus } | null;
@@ -259,7 +275,7 @@ export class AutoLoginManager {
       if (this.lastAttemptAt !== null && now - this.lastAttemptAt < this.cooldownMs) return this.result("cooldown");
       this.lastAttemptAt = now;
       const trigger = await this.loadTokens();
-      return await this.launch(reason, trigger?.accessToken, this.cooldownMs);
+      return await this.launch(reason, trigger?.accessToken, this.cooldownMs, opts.switchUser === true);
     } finally {
       this.busy = false;
     }
@@ -270,7 +286,7 @@ export class AutoLoginManager {
    * Returns within launchWaitMs and never waits for the user: when a confirmation is still outstanding at that point
    * it replies "confirming" and the confirmation and launch continue in the background.
    */
-  async loginNow(opts: { force?: boolean } = {}): Promise<AutoLoginResult> {
+  async loginNow(opts: { force?: boolean; switchUser?: boolean } = {}): Promise<AutoLoginResult> {
     const { config } = this.deps;
     if (config.authMethod !== "oauth") {
       return { status: "disabled", message: "Login applies to WP_AUTH_METHOD=oauth only; this server uses an application password." };
@@ -289,13 +305,13 @@ export class AutoLoginManager {
       clearTimeout(timer);
     }
   }
-  private async loginNowGuarded(opts: { force?: boolean }): Promise<AutoLoginResult> {
+  private async loginNowGuarded(opts: { force?: boolean; switchUser?: boolean }): Promise<AutoLoginResult> {
     const { config } = this.deps;
     const tokens = await this.loadTokens();
     const loggedIn =
       assessTokens(tokens, this.now(), { hasEndpointOverrides: this.hasEndpointOverrides }) !== "dead" &&
       !(await this.serverRejectedTokens());
-    if (loggedIn && !opts.force) {
+    if (loggedIn && !opts.force && !opts.switchUser) {
       return {
         status: "logged-in",
         message: "Already logged in to WordPress, so no login page was opened. Set force to true only if the user wants to log in again.",
@@ -303,9 +319,9 @@ export class AutoLoginManager {
     }
     // The tool may override the user's logout or the auto-login opt-out; ask first when the client can be asked.
     const overrides = !config.oauthAutoLogin || (await isLoggedOut(config.siteUrl, this.stateDir));
-    // `force` is model-supplied, so it needs the same confirmation; the minimum interval is checked first so a
+    // `force` and `switchUser` are model-supplied, so they need the same confirmation; the minimum interval is checked first so a
     // prompt-injected caller cannot also spam confirmation prompts.
-    if ((overrides || (opts.force && loggedIn)) && this.deps.confirmOverride) {
+    if ((overrides || opts.switchUser || (opts.force && loggedIn)) && this.deps.confirmOverride) {
       const early = this.now();
       if (this.lastAttemptAt !== null && early - this.lastAttemptAt < MIN_EXPLICIT_INTERVAL_MS) return this.result("cooldown");
       if (this.lastPromptAt !== null && early - this.lastPromptAt < MIN_PROMPT_INTERVAL_MS) {
@@ -319,7 +335,7 @@ export class AutoLoginManager {
       let ok: boolean | "unavailable" = false;
       this.confirming = true;
       try {
-        ok = await this.deps.confirmOverride(overrides ? "override" : "force");
+        ok = await this.deps.confirmOverride(opts.switchUser ? "switch" : overrides ? "override" : "force");
       } catch {
         ok = false;
       } finally {
@@ -337,7 +353,7 @@ export class AutoLoginManager {
     const now = this.now();
     if (this.lastAttemptAt !== null && now - this.lastAttemptAt < MIN_EXPLICIT_INTERVAL_MS) return this.result("cooldown");
     this.lastAttemptAt = now;
-    return this.launch("explicit", tokens?.accessToken, MIN_EXPLICIT_INTERVAL_MS);
+    return this.launch("explicit", tokens?.accessToken, MIN_EXPLICIT_INTERVAL_MS, opts.switchUser === true);
   }
   private async serverRejectedTokens(): Promise<boolean> {
     try {
@@ -349,10 +365,58 @@ export class AutoLoginManager {
   cancel(): void {
     this.abort?.abort();
   }
+  /**
+   * The logout tool: same semantics as the logout subcommand (revoke at the server, clear the Keychain item, leave
+   * the logged-out marker), plus cancelling a pending login, clearing the launch record so the next start is not held
+   * back by the cooldown, and dropping cached tokens. Asks first when the client can; proceeds when it cannot,
+   * because logging out only reduces access. Never logs token values.
+   */
+  async logoutNow(): Promise<string> {
+    const { config, store } = this.deps;
+    if (config.authMethod !== "oauth") return "Logout applies to WP_AUTH_METHOD=oauth only; this server uses an application password.";
+    if (this.deps.confirmOverride) {
+      let ok: boolean | "unavailable" = false;
+      this.confirming = true;
+      try {
+        ok = await this.deps.confirmOverride("logout");
+      } catch {
+        ok = false;
+      } finally {
+        this.confirming = false;
+      }
+      if (ok === false) {
+        this.log("Logout declined or cancelled.");
+        return "The user did not confirm the logout, so nothing was changed. Do not call logout again unless the user asks you to.";
+      }
+    }
+    this.cancel();
+    const lines: string[] = [];
+    let revoked = false;
+    try {
+      revoked = await (this.deps.runLogout ?? defaultRunLogout)({
+        config,
+        store,
+        deps: {
+          log: (l) => { lines.push(l); this.log(l); },
+          http: this.deps.http,
+          discover: this.deps.discover,
+          onLoggedOut: async () => {
+            await markLoggedOut(config.siteUrl, this.stateDir);
+            await clearLastLaunch(config.siteUrl, this.stateDir);
+          },
+        },
+      });
+    } finally {
+      this.deps.onLoggedOut?.();
+    }
+    const outcome = lines[lines.length - 1] ?? (revoked ? "Logged out." : "Logout incomplete.");
+    return `${outcome} The login page opens by itself the next time the MCP server reconnects or restarts.`;
+  }
   private launch(
     reason: "startup" | "tool" | "explicit",
     triggerAccessToken: string | undefined,
-    minIntervalMs: number
+    minIntervalMs: number,
+    switchUser = false
   ): Promise<AutoLoginResult> {
     const { config, store } = this.deps;
     const ac = new AbortController();
@@ -390,6 +454,7 @@ export class AutoLoginManager {
       discover: this.deps.discover,
       timeoutMs: this.deps.listenerTimeoutMs,
       signal: ac.signal,
+      switchUser,
       // Early read-only pass so a skipped attempt makes no request; repeated under the port, where the marker is written.
       precheck: () => skipCheck(true),
       beforeLaunch: async () => {
@@ -449,10 +514,11 @@ const loginToolFailed = () => `The WordPress login could not be started. See ${l
 export async function runLoginTool(
   manager: Pick<AutoLoginManager, "loginNow">,
   force: boolean,
-  logErr: (...args: unknown[]) => void = logLine
+  logErr: (...args: unknown[]) => void = logLine,
+  switchUser = false
 ): Promise<string> {
   try {
-    const r = await manager.loginNow({ force });
+    const r = await manager.loginNow({ force, switchUser });
     return r.message ?? loginToolFailed();
   } catch (e) {
     logErr("Login tool failed:", e instanceof Error ? e.message : "unknown error");
@@ -460,11 +526,24 @@ export async function runLoginTool(
   }
 }
 
+const loginToolFailedLogout = () => `The WordPress logout failed. See ${logLocation()}.`;
+/** Body of the logout tool. Logs a sanitized line (message only, never tokens) when the logout throws. */
+export async function runLogoutTool(
+  manager: Pick<AutoLoginManager, "logoutNow">,
+  logErr: (...args: unknown[]) => void = logLine
+): Promise<string> {
+  try {
+    return await manager.logoutNow();
+  } catch (e) {
+    logErr("Logout tool failed:", e instanceof Error ? e.message : "unknown error");
+    return loginToolFailedLogout();
+  }
+}
 export interface ConfirmDeps {
   /** The elicitation capability the client declared at initialize, if any. */
   capability: () => { form?: object; url?: object } | undefined;
   /** Shows a form confirmation; resolves the user's action. Rejects on timeout or transport error. */
-  ask: (kind: "override" | "force") => Promise<{ action: string }>;
+  ask: (kind: ConfirmKind) => Promise<{ action: string }>;
   env?: Record<string, string | undefined>;
   log?: (line: string) => void;
 }
@@ -473,7 +552,7 @@ export interface ConfirmDeps {
  * Fails closed: a client that does not declare form elicitation (none, or url-only) gets "unavailable" and no login
  * opens, unless WP_MCP_LOGIN_NO_CONFIRM=true is set. Logs the outcome (no URLs, no secrets).
  */
-export async function confirmWithClient(d: ConfirmDeps, kind: "override" | "force"): Promise<boolean | "unavailable"> {
+export async function confirmWithClient(d: ConfirmDeps, kind: ConfirmKind): Promise<boolean | "unavailable"> {
   const log = d.log ?? ((l: string) => logLine(l));
   const env = d.env ?? process.env;
   const e = d.capability();

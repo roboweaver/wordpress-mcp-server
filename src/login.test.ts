@@ -107,6 +107,76 @@ describe("runLogin", () => {
   });
 });
 
+describe("runLogin switchUser", () => {
+  /** Browser stand-in: unwraps redirect_to from the WordPress logout URL, then completes the loopback callback. */
+  const switchBrowser = (s: Awaited<ReturnType<typeof setup>>, seen: string[]) => async (url: string) => {
+    seen.push(url);
+    const target = new URL(url).searchParams.get("redirect_to") ?? url;
+    await fetch(`http://127.0.0.1:${s.port}/callback?code=thecode&state=${new URL(target).searchParams.get("state")}`);
+  };
+  const stubHttp = (calls: string[], exchangeStatus = 200) => (async (req: { url: string; data: string }) => {
+    const url = req.url;
+    const p = new URLSearchParams(req.data);
+    if (url.endsWith("/oauth/revoke/")) { calls.push(`revoke:${p.get("token_type_hint")}`); return { status: 200, data: {}, headers: {} }; }
+    calls.push("exchange");
+    return exchangeStatus === 200
+      ? { status: 200, data: { access_token: "AT-NEW", refresh_token: "RT-NEW", token_type: "Bearer", expires_in: 3600 }, headers: {} }
+      : { status: 400, data: { error: "invalid_grant" }, headers: {} };
+  }) as unknown as HttpPost;
+  it("opens the WordPress logout URL wrapping the authorize URL, and still completes", async () => {
+    const s = await setup();
+    const seen: string[] = [];
+    s.deps.openBrowser = switchBrowser(s, seen);
+    s.deps.switchUser = true;
+    s.deps.http = stubHttp([]);
+    const store = new MemoryTokenStore();
+    await runLogin({ config: s.config, store, deps: s.deps });
+    const u = new URL(seen[0]);
+    expect(u.pathname).toBe("/wp-login.php");
+    expect(u.searchParams.get("action")).toBe("logout");
+    const inner = new URL(u.searchParams.get("redirect_to")!);
+    expect(inner.pathname).toBe("/oauth/authorize/");
+    expect(inner.searchParams.has("prompt")).toBe(false);
+    expect(store.tokens?.accessToken).toBe("AT-NEW");
+  });
+  it("revokes the previous tokens only after the new login succeeded, and logs no token", async () => {
+    const s = await setup();
+    const calls: string[] = [];
+    s.deps.openBrowser = switchBrowser(s, []);
+    s.deps.switchUser = true;
+    s.deps.http = stubHttp(calls);
+    const store = new MemoryTokenStore();
+    store.tokens = { accessToken: "AT-OLD", refreshToken: "RT-OLD" };
+    await runLogin({ config: s.config, store, deps: s.deps });
+    expect(calls).toEqual(["exchange", "revoke:refresh_token", "revoke:access_token"]);
+    expect(store.tokens?.accessToken).toBe("AT-NEW");
+    expect(s.out.join("\n")).not.toMatch(/AT-OLD|RT-OLD|AT-NEW|RT-NEW/);
+  });
+  it("keeps the previous tokens when the new login fails", async () => {
+    const s = await setup();
+    const calls: string[] = [];
+    s.deps.openBrowser = switchBrowser(s, []);
+    s.deps.switchUser = true;
+    s.deps.http = stubHttp(calls, 400);
+    const store = new MemoryTokenStore();
+    store.tokens = { accessToken: "AT-OLD", refreshToken: "RT-OLD" };
+    await expect(runLogin({ config: s.config, store, deps: s.deps })).rejects.toThrow(/Token request failed/);
+    expect(calls).toEqual(["exchange"]);
+    expect(store.tokens?.accessToken).toBe("AT-OLD");
+  });
+  it("without switchUser the authorize URL is opened directly and nothing is revoked", async () => {
+    const s = await setup();
+    const calls: string[] = [];
+    const seen: string[] = [];
+    s.deps.openBrowser = switchBrowser(s, seen);
+    s.deps.http = stubHttp(calls);
+    const store = new MemoryTokenStore();
+    store.tokens = { accessToken: "AT-OLD" };
+    await runLogin({ config: s.config, store, deps: s.deps });
+    expect(new URL(seen[0]).pathname).toBe("/oauth/authorize/");
+    expect(calls).toEqual(["exchange"]);
+  });
+});
 describe("runLogin client document check", () => {
   it("fails before any browser opens or URL is printed when the document lacks the port", async () => {
     const s = await setup();
