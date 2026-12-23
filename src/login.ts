@@ -7,6 +7,7 @@ import {
 } from "./oauth.js";
 import { discoverEndpoints, type Endpoints } from "./discovery.js";
 import { validateTarget } from "./security.js";
+import { loginCommandFor } from "./launch.js";
 import { checkClientDocument } from "./client-document.js";
 import type { HttpGet } from "./discovery.js";
 
@@ -36,6 +37,11 @@ export interface LoginDeps {
    * WordPress logout first. After the new tokens are saved, the previous tokens are revoked (best effort).
    */
   switchUser?: boolean;
+  /**
+   * Resolves true when a logout happened (in any process) after `startedAt`, the epoch ms when this login began.
+   * Then the login stores nothing, and tokens already issued are revoked.
+   */
+  loggedOutSince?: (startedAt: number) => Promise<boolean>;
   /** Called after the tokens were saved successfully. */
   onLoggedIn?: () => Promise<void>;
 }
@@ -51,6 +57,7 @@ export async function runLogin({ config, store, deps }: { config: WPConfig; stor
   if (config.authMethod !== "oauth") {
     throw new Error("Login applies to WP_AUTH_METHOD=oauth only.");
   }
+  const startedAt = Date.now();
   const endpoints = await (deps.discover ?? ((c) => discoverEndpoints(c)))(config);
   await validateTarget(endpoints.authorize, config);
   await validateTarget(endpoints.token, config);
@@ -89,7 +96,14 @@ export async function runLogin({ config, store, deps }: { config: WPConfig; stor
     },
   });
 
+  const cancelledByLogout = () => new Error("Login cancelled: you logged out after this login started, so nothing was stored.");
+  const loggedOutMeanwhile = () => deps.loggedOutSince?.(startedAt).catch(() => false) ?? Promise.resolve(false);
+  if (await loggedOutMeanwhile()) throw cancelledByLogout();
   const tokens = await exchangeCode({ config, tokenUrl: endpoints.token, clientSecret, http: deps.http }, code, verifier);
+  if (await loggedOutMeanwhile()) {
+    await revokeIssued(config, endpoints, clientSecret, tokens, deps.http);
+    throw cancelledByLogout();
+  }
   // Save only after a successful exchange; a failed login stores nothing.
   try {
     if (secretIsNew && clientSecret) await store.saveClientSecret(clientSecret);
@@ -146,7 +160,18 @@ export async function runLogout({ config, store, deps }: { config: WPConfig; sto
     throw new Error("Logout applies to WP_AUTH_METHOD=oauth only.");
   }
   await deps.onLoggedOut?.();
-  const tokens = await store.load();
+  let tokens;
+  try {
+    tokens = await store.load();
+  } catch {
+    // The marker is already written, so no login starts; the tokens may still be stored and unrevoked.
+    await store.clear().catch(() => undefined);
+    deps.log(
+      `Logout of ${config.siteUrl} incomplete: the stored tokens could not be read from the macOS Keychain, so they were not revoked at the server` +
+        ` and may still be stored. Unlock the Keychain and run the logout command from a terminal to finish: ${loginCommandFor("logout")}`
+    );
+    return false;
+  }
   if (!tokens) {
     deps.log(`No stored login for ${config.siteUrl}; nothing to revoke.`);
     await store.clear();

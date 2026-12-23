@@ -18,6 +18,7 @@ export function stateKey(siteUrl: string): string {
   return createHash("sha256").update(origin).digest("hex").slice(0, 16);
 }
 const loggedOutPath = (siteUrl: string, dir: string) => join(dir, `logged-out-${stateKey(siteUrl)}`);
+const logoutAtPath = (siteUrl: string, dir: string) => join(dir, `logout-at-${stateKey(siteUrl)}.json`);
 const launchPath = (siteUrl: string, dir: string) => join(dir, `auto-login-${stateKey(siteUrl)}.json`);
 async function write(path: string, dir: string, content: string): Promise<void> {
   try {
@@ -30,6 +31,17 @@ async function write(path: string, dir: string, content: string): Promise<void> 
 }
 export async function markLoggedOut(siteUrl: string, dir: string = defaultStateDir()): Promise<void> {
   await write(loggedOutPath(siteUrl, dir), dir, "");
+  // Unlike the marker, this timestamp is never consumed at startup, so a login started before the logout stays refused.
+  await write(logoutAtPath(siteUrl, dir), dir, JSON.stringify({ loggedOutAt: Date.now() }));
+}
+/** True when a logout (any process) happened after `sinceMs`. Used to refuse tokens from a login started earlier. */
+export async function loggedOutSince(siteUrl: string, sinceMs: number, dir: string = defaultStateDir()): Promise<boolean> {
+  try {
+    const parsed = JSON.parse(await fs.readFile(logoutAtPath(siteUrl, dir), "utf8")) as { loggedOutAt?: unknown };
+    return typeof parsed.loggedOutAt === "number" && parsed.loggedOutAt > sinceMs;
+  } catch {
+    return false;
+  }
 }
 export async function clearLoggedOut(siteUrl: string, dir: string = defaultStateDir()): Promise<void> {
   await fs.unlink(loggedOutPath(siteUrl, dir)).catch(() => undefined);

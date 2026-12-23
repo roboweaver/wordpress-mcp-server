@@ -244,6 +244,40 @@ describe("runLogin save failure", () => {
     expect(err.message).not.toMatch(/AT-1|boom/);
   });
 });
+describe("runLogin logout during login", () => {
+  it("stores nothing and exchanges no code when a logout happened after the login started", async () => {
+    const s = await setup();
+    const store = new MemoryTokenStore();
+    let exchanged = false;
+    s.deps.http = async () => { exchanged = true; return { status: 200, data: { access_token: "AT-1", token_type: "Bearer", expires_in: 3600 } }; };
+    s.deps.loggedOutSince = async (startedAt) => startedAt > 0;
+    const err = await runLogin({ config: s.config, store, deps: s.deps }).catch((e) => e as Error);
+    expect(err.message).toMatch(/logged out after this login started/);
+    expect(store.tokens).toBeNull();
+    expect(exchanged).toBe(false);
+  });
+  it("revokes the issued tokens and stores nothing when the logout lands during the exchange", async () => {
+    const s = await setup();
+    const store = new MemoryTokenStore();
+    const revoked: (string | null)[] = [];
+    s.deps.http = async (cfg) => {
+      if (cfg.url.endsWith("/oauth/revoke/")) { revoked.push(new URLSearchParams(cfg.data).get("token")); return { status: 200, data: {} }; }
+      return { status: 200, data: { access_token: "AT-1", token_type: "Bearer", expires_in: 3600 } };
+    };
+    let calls = 0;
+    s.deps.loggedOutSince = async () => ++calls > 1;
+    await expect(runLogin({ config: s.config, store, deps: s.deps })).rejects.toThrow(/logged out/);
+    expect(store.tokens).toBeNull();
+    expect(revoked).toEqual(["AT-1"]);
+  });
+  it("stores tokens normally when no logout happened", async () => {
+    const s = await setup();
+    const store = new MemoryTokenStore();
+    s.deps.loggedOutSince = async () => false;
+    await runLogin({ config: s.config, store, deps: s.deps });
+    expect(store.tokens?.accessToken).toBe("AT-1");
+  });
+});
 describe("runLogout", () => {
   function fakeHttp(status = 200) {
     const calls: { url: string; body: URLSearchParams }[] = [];
@@ -308,6 +342,22 @@ describe("runLogout", () => {
     expect(text).toContain("could NOT be removed locally");
     expect(text).not.toContain("removed locally.");
     expect(text).not.toContain("SECRET");
+  });
+  it("when the store cannot be read, keeps the marker, reports incomplete and tells the user to run the CLI logout", async () => {
+    const store = new MemoryTokenStore();
+    store.load = async () => { throw new Error("keychain locked AT-SECRET"); };
+    const cleared = vi.fn(async () => undefined);
+    store.clear = cleared;
+    const marked = vi.fn(async () => undefined);
+    const out: string[] = [];
+    const ok = await runLogout({ config: cfg, store, deps: { log: (l) => out.push(l), onLoggedOut: marked } });
+    expect(ok).toBe(false);
+    expect(marked).toHaveBeenCalledTimes(1);
+    expect(cleared).toHaveBeenCalled();
+    const text = out.join("\n");
+    expect(text).toMatch(/incomplete/);
+    expect(text).toMatch(/logout$/m);
+    expect(text).not.toMatch(/SECRET|keychain locked/);
   });
   it("does nothing harmful when not logged in", async () => {
     const store = new MemoryTokenStore();

@@ -153,7 +153,7 @@ npx -y https://github.com/roboweaver/wordpress-mcp-server/releases/download/v2.0
 ```
 From a source checkout: `node path/to/wordpress-mcp-server/build/index.js logout`.
 
-The `logout` MCP tool does the same: it asks you to confirm when the client can ask (declined or cancelled changes nothing; a client that cannot ask proceeds, because logging out only reduces access), cancels a login still waiting in the browser, revokes the tokens, removes the Keychain entry, writes the logout marker, clears the launch record and drops cached tokens. The reply says whether the tokens were revoked or removed locally only. After it, the browser login opens by itself on the next reconnect or restart.
+The `logout` MCP tool does the same: it asks you to confirm when the client can ask (declined or cancelled changes nothing; a client that cannot ask proceeds, because logging out only reduces access), cancels a login still waiting in the browser, revokes the tokens, removes the Keychain entry, writes the logout marker, clears the launch record and drops cached tokens. The reply says whether the tokens were revoked or removed locally only. The confirmation is shown at most once per 60 s, like the `login` tool's. A login still waiting in another server process or in the terminal is not cancelled, but it stores nothing: `logout` records the time in `~/.wordpress-mcp`, and a login that started earlier checks it before and after the code exchange, revokes any tokens it was issued and fails with "you logged out after this login started". If the Keychain cannot be read, `logout` keeps the marker (so no login starts), says the logout is incomplete and tells you to run the CLI `logout` from a terminal. After it, the browser login opens by itself on the next reconnect or restart.
 `logout` also writes the logout marker that suppresses tool-triggered automatic login until the server next starts. It revokes the refresh token and then the access token at the server's revocation endpoint (RFC 7009), then always removes the Keychain entry. If the server has no revocation endpoint or the call fails, it says the tokens were removed locally only and exits 1. It never prints tokens. Logging out of WordPress in the browser also revokes the MCP tokens (see [Logout revocation scope](#logout-revocation-scope)).
 ### Token storage
 Tokens are stored in the macOS Keychain under service `wordpress-mcp-oauth`, account = the site origin (`https://example.com`). A client secret, if one is used, is stored under the account `https://example.com#client-secret`. Writes go through `security -i` on stdin, so secrets never appear in process arguments. `logout` removes the token entry. Logging in again overwrites the stored token without revoking the earlier one; run `logout` first if you want that.
@@ -260,6 +260,8 @@ npm run build   # compile TypeScript to build/
 npm test        # run the vitest unit tests
 npm run dev     # watch mode (recompile on change)
 ```
+
+To check the switch-user URL against a real WordPress without credentials, run `WP_LIVE_SITE_URL=http://localhost:8089 npm test`: it confirms WordPress shows its logout confirmation and keeps the authorize URL in `redirect_to`. Signing in as the other user and approving still has to be tried by hand.
 
 Unit tests cover target validation / SSRF guard (`validateTarget`), configuration loading (`loadConfig`), the Keychain store, the OAuth helpers (PKCE, token requests, loopback listener), the auth providers, the request client, and the `login` and `logout` commands and endpoint discovery.
 

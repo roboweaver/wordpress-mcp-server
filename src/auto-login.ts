@@ -8,7 +8,7 @@ import { PortBusyError } from "./oauth.js";
 import { LoginSkipped, runLogin as defaultRunLogin, runLogout as defaultRunLogout, systemOpenBrowser, type LoginDeps } from "./login.js";
 import { ClientDocumentError } from "./client-document.js";
 import { logLine, logLocation } from "./logger.js";
-import { clearLastLaunch, clearLoggedOut, defaultStateDir, isLoggedOut, markLoggedOut, readLastLaunch, writeLastLaunch } from "./login-state.js";
+import { clearLastLaunch, clearLoggedOut, defaultStateDir, isLoggedOut, loggedOutSince, markLoggedOut, readLastLaunch, writeLastLaunch } from "./login-state.js";
 /** After this long past access-token expiry an IndieAuth refresh token (about 300 s lifetime) is certainly dead. */
 export const STARTUP_REFRESH_GRACE_MS = 600_000;
 export const COOLDOWN_MS = 120_000;
@@ -196,6 +196,7 @@ export class AutoLoginManager {
   private lastAttemptAt: number | null = null;
   /** When the login tool last showed a confirmation prompt, whatever the outcome. */
   private lastPromptAt: number | null = null;
+  private lastLogoutPromptAt: number | null = null;
   private pending: { status: AutoLoginStatus } | null = null;
   private abort: AbortController | null = null;
   /** In-process single-flight guard: set synchronously before the first await of a login attempt. */
@@ -375,6 +376,12 @@ export class AutoLoginManager {
     const { config, store } = this.deps;
     if (config.authMethod !== "oauth") return "Logout applies to WP_AUTH_METHOD=oauth only; this server uses an application password.";
     if (this.deps.confirmOverride) {
+      const early = this.now();
+      if (this.lastLogoutPromptAt !== null && early - this.lastLogoutPromptAt < MIN_PROMPT_INTERVAL_MS) {
+        this.log(`Logout confirmation not shown again: last prompt was ${Math.round((early - this.lastLogoutPromptAt) / 1000)}s ago (minimum ${MIN_PROMPT_INTERVAL_MS / 1000}s).`);
+        return "The user was not asked again and nothing was changed, because a logout confirmation was shown a moment ago. Do not call logout again unless the user asks you to.";
+      }
+      this.lastLogoutPromptAt = early;
       let ok: boolean | "unavailable" = false;
       this.confirming = true;
       try {
@@ -409,6 +416,7 @@ export class AutoLoginManager {
     } finally {
       this.deps.onLoggedOut?.();
     }
+    if (!revoked && lines.some((l) => l.includes("could not be read"))) return lines[lines.length - 1];
     const outcome = lines[lines.length - 1] ?? (revoked ? "Logged out." : "Logout incomplete.");
     return `${outcome} The login page opens by itself the next time the MCP server reconnects or restarts.`;
   }
@@ -457,6 +465,8 @@ export class AutoLoginManager {
       switchUser,
       // Early read-only pass so a skipped attempt makes no request; repeated under the port, where the marker is written.
       precheck: () => skipCheck(true),
+      // A logout in any process after this login began means its tokens must not be stored.
+      loggedOutSince: (startedAt) => loggedOutSince(config.siteUrl, startedAt, this.stateDir),
       beforeLaunch: async () => {
         // Runs while this process holds the loopback port, so the checks and the marker write cannot race.
         await skipCheck();
@@ -526,7 +536,8 @@ export async function runLoginTool(
   }
 }
 
-const loginToolFailedLogout = () => `The WordPress logout failed. See ${logLocation()}.`;
+const loginToolFailedLogout = () =>
+  `The WordPress logout failed or is incomplete. See ${logLocation()}. Ask the user to run the logout command from a terminal to finish: ${loginCommandFor("logout")}`;
 /** Body of the logout tool. Logs a sanitized line (message only, never tokens) when the logout throws. */
 export async function runLogoutTool(
   manager: Pick<AutoLoginManager, "logoutNow">,

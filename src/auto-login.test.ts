@@ -8,7 +8,7 @@ import type { WPConfig } from "./config.js";
 import type { HttpPost } from "./oauth.js";
 import type { HttpGet } from "./discovery.js";
 import { MemoryTokenStore, type StoredTokens } from "./token-store.js";
-import { markLoggedOut, isLoggedOut, writeLastLaunch, readLastLaunch, stateKey } from "./login-state.js";
+import { markLoggedOut, isLoggedOut, loggedOutSince, writeLastLaunch, readLastLaunch, stateKey } from "./login-state.js";
 import {
   AutoLoginManager, assessTokens, confirmWithClient, runLoginTool, runLogoutTool, guiOpenBrowser, validateOpenUrl, PENDING_STATUSES, STARTUP_REFRESH_GRACE_MS, MIN_PROMPT_INTERVAL_MS,
   type AutoLoginDeps,
@@ -343,12 +343,25 @@ describe("suppression", () => {
   });
   it("a successful login clears the logged-out marker", async () => {
     const s = await setup();
-    const m = s.make();
-    await m.requestLogin("tool");
+    const m = s.make({ confirmOverride: async () => true });
     await markLoggedOut(s.config.siteUrl, dir);
+    await new Promise((r) => setTimeout(r, 5));
+    await m.loginNow({});
     const state = new URL(s.opened[0]).searchParams.get("state");
     await fetch(`http://127.0.0.1:${s.port}/callback?code=thecode&state=${state}`);
     await vi.waitFor(async () => expect(await isLoggedOut(s.config.siteUrl, dir)).toBe(false));
+  });
+  it("a logout after the login started (any process) stores no tokens and keeps the marker", async () => {
+    const s = await setup();
+    const m = s.make();
+    await m.requestLogin("tool");
+    await new Promise((r) => setTimeout(r, 5));
+    await markLoggedOut(s.config.siteUrl, dir);
+    const state = new URL(s.opened[0]).searchParams.get("state");
+    await fetch(`http://127.0.0.1:${s.port}/callback?code=thecode&state=${state}`).catch(() => undefined);
+    await new Promise((r) => setTimeout(r, 200));
+    expect(await isLoggedOut(s.config.siteUrl, dir)).toBe(true);
+    expect(s.store.tokens?.accessToken).not.toBe("AT-NEW");
   });
 });
 describe("reason messages", () => {
@@ -935,6 +948,39 @@ describe("logout tool", () => {
     expect((await s.make({ http: undefined }).onStartup())?.status).toBe("opened");
     expect(s.opened).toHaveLength(1);
     expect(stateKey(s.config.siteUrl)).toBeTruthy();
+  });
+  it("does not show the logout prompt again within the minimum interval", async () => {
+    const confirmOverride = vi.fn(async () => false);
+    const { m } = await withLogin({ confirmOverride });
+    await m.logoutNow();
+    const out = await m.logoutNow();
+    expect(confirmOverride).toHaveBeenCalledTimes(1);
+    expect(out).toMatch(/not asked again/);
+  });
+  it("a logout after a login started makes that login store nothing, across managers", async () => {
+    const { s, m } = await withLogin();
+    const startedAt = Date.now() - 1;
+    await m.logoutNow();
+    expect(await loggedOutSince(s.config.siteUrl, startedAt, dir)).toBe(true);
+    expect(await loggedOutSince(s.config.siteUrl, Date.now() + 10_000, dir)).toBe(false);
+    // The record survives the startup that consumes the marker.
+    await s.make({ http: undefined }).onStartup();
+    expect(await isLoggedOut(s.config.siteUrl, dir)).toBe(false);
+    expect(await loggedOutSince(s.config.siteUrl, startedAt, dir)).toBe(true);
+  });
+  it("a throwing token store leaves the marker and tells the user to run the CLI logout", async () => {
+    const { s, m } = await withLogin();
+    s.store.load = async () => { throw new Error("locked AT-OLD"); };
+    const out = await runLogoutTool(m);
+    expect(await isLoggedOut(s.config.siteUrl, dir)).toBe(true);
+    expect(out).toMatch(/incomplete/);
+    expect(out).toMatch(/logout/);
+    expect(out).not.toMatch(/reconnects or restarts/);
+    expect(out).not.toMatch(SECRETS);
+  });
+  it("the failure message of a throwing logout tells the user to run the CLI logout", async () => {
+    const out = await runLogoutTool({ logoutNow: async () => { throw new Error("x"); } }, vi.fn());
+    expect(out).toMatch(/logout command from a terminal/);
   });
   it("reports an application-password server and logs a throwing logout without detail", async () => {
     const s = await setup({ authMethod: "app-password" });

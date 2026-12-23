@@ -11,7 +11,7 @@ import { AutoLoginManager, confirmWithClient, guiOpenBrowser, runLoginTool, runL
 import { packageVersion } from "./launch.js";
 import { toolError } from "./tool-errors.js";
 import { fatalStackLine, initLogger, logLine } from "./logger.js";
-import { clearLastLaunch, clearLoggedOut, markLoggedOut } from "./login-state.js";
+import { clearLastLaunch, clearLoggedOut, loggedOutSince, markLoggedOut } from "./login-state.js";
 import { randomUUID } from "node:crypto";
 
 // ================ INTERFACES ================
@@ -1795,6 +1795,7 @@ async function main() {
           noBrowser: process.argv.includes("--no-browser"),
           switchUser: process.argv.includes("--switch-user"),
           onLoggedIn: () => clearLoggedOut(config.siteUrl),
+          loggedOutSince: (startedAt) => loggedOutSince(config.siteUrl, startedAt),
         },
       });
       process.exit(0);
